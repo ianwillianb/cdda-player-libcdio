@@ -37,7 +37,10 @@ The APK is written to
 `android/app/build/outputs/apk/release/app-release.apk`. It is signed with the
 debug key for sideload testing, not Play Store publication. In the app, choose
 WAV/MP3/FLAC files, an ISO image containing audio files, or select a CUE sheet
-and its referenced BIN file together.
+and its referenced BIN file together. Embedded title, artist, and album tags
+are shown when available. The Internet Radio view uses Radio Browser to choose
+a country and city; previous/next skip through stations returned for that city.
+Android system-bar insets keep the controls above the status and navigation bars.
 
 ## GitHub releases
 
