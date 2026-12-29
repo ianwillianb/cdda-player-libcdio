@@ -138,5 +138,19 @@
     "text": "#443d2d",
     "accent": "#aa8750",
     "border": "#8c8066"
+  },
+  {
+    "id": "obsidian",
+    "name": "Obsidian Black",
+    "panelTop": "#14161a",
+    "panelBottom": "#07080a",
+    "lcdTop": "#09111c",
+    "lcdBottom": "#03060c",
+    "lcdText": "#64b5ff",
+    "buttonTop": "#20242c",
+    "buttonBottom": "#0f1217",
+    "text": "#eef4ff",
+    "accent": "#0a84ff",
+    "border": "#2c3a4f"
   }
 ]

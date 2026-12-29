@@ -75,9 +75,11 @@ class MainActivity : Activity() {
     private val themedButtons = mutableListOf<Button>()
     private val themedLabels = mutableListOf<TextView>()
     private var countries = emptyList<RadioCountry>()
+    private var states = emptyList<String>()
     private var cities = emptyList<String>()
     private var stations = emptyList<RadioStation>()
     private var selectedCountry: String? = null
+    private var selectedState: String? = null
     private var selectedCity: String? = null
     private var currentRadioIndex = -1
     private var isRadioMode = false
@@ -88,9 +90,11 @@ class MainActivity : Activity() {
     private var currentDurationMs = 0
     private var seeking = false
     private var countryRequestGeneration = 0
+    private var stateRequestGeneration = 0
     private var cityRequestGeneration = 0
     private var stationRequestGeneration = 0
     private var countryTimeout: Runnable? = null
+    private var stateTimeout: Runnable? = null
     private var cityTimeout: Runnable? = null
     private var stationTimeout: Runnable? = null
     private var radioRetryAction: (() -> Unit)? = null
@@ -140,6 +144,7 @@ class MainActivity : Activity() {
     private lateinit var cityRetryButton: Button
     private lateinit var radioSelectors: LinearLayout
     private lateinit var countrySpinner: Spinner
+    private lateinit var stateSpinner: Spinner
     private lateinit var citySpinner: Spinner
 
     // Poll local playback only while it is actually playing; a seek gesture
@@ -198,6 +203,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(progressUpdater)
         countryTimeout?.let { mainHandler.removeCallbacks(it) }
+        stateTimeout?.let { mainHandler.removeCallbacks(it) }
         cityTimeout?.let { mainHandler.removeCallbacks(it) }
         stationTimeout?.let { mainHandler.removeCallbacks(it) }
         releaseEqualizer()
@@ -355,6 +361,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         countrySpinner = makeSpinner()
+        stateSpinner = makeSpinner().apply { isEnabled = false }
         citySpinner = makeSpinner().apply { isEnabled = false }
         fun radioField(label: String, spinner: Spinner): LinearLayout {
             val labelView = TextView(this).apply {
@@ -375,9 +382,11 @@ class MainActivity : Activity() {
             }
         }
         radioSelectors.addView(radioField("COUNTRY", countrySpinner),
-            LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginEnd = dp(6) })
+            LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginEnd = dp(4) })
+        radioSelectors.addView(radioField("STATE", stateSpinner),
+            LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
         radioSelectors.addView(radioField("CITY", citySpinner),
-            LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginStart = dp(6) })
+            LinearLayout.LayoutParams(0, dp(64), 1f).apply { marginStart = dp(4) })
         panel.addView(radioSelectors, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
         ).apply { topMargin = dp(12) })
@@ -978,6 +987,9 @@ class MainActivity : Activity() {
             countrySpinner.backgroundTintList = android.content.res.ColorStateList.valueOf(
                 Color.parseColor(theme.border)
             )
+            stateSpinner.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.border)
+            )
             citySpinner.backgroundTintList = android.content.res.ColorStateList.valueOf(
                 Color.parseColor(theme.border)
             )
@@ -1038,10 +1050,11 @@ class MainActivity : Activity() {
             marginEnd = dp(5)
         }
 
-    /** Connects country/city selections to cancellable, generation-checked searches. */
+    /** Connects country/state/city selections to cancellable, generation-checked searches. */
     private fun configureRadioSpinners() {
         countrySpinner.adapter = spinnerAdapter(listOf("Choose country"))
-        citySpinner.adapter = spinnerAdapter(listOf("Choose city"))
+        stateSpinner.adapter = spinnerAdapter(listOf("Choose state"))
+        citySpinner.adapter = spinnerAdapter(listOf("All cities"))
         countrySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
 
@@ -1051,8 +1064,52 @@ class MainActivity : Activity() {
                 position: Int,
                 id: Long
             ) {
-                val country = countries.getOrNull(position - 1)?.name
+                val selected = countries.getOrNull(position - 1)
+                val country = selected?.name
                 if (country == selectedCountry) return
+                stateRequestGeneration++
+                cityRequestGeneration++
+                stationRequestGeneration++
+                stateTimeout?.let { mainHandler.removeCallbacks(it) }
+                cityTimeout?.let { mainHandler.removeCallbacks(it) }
+                stationTimeout?.let { mainHandler.removeCallbacks(it) }
+                stateTimeout = null
+                cityTimeout = null
+                stationTimeout = null
+                radioRetryAction = null
+                cityRetryButton.visibility = View.GONE
+                stopPlayback()
+                selectedCountry = country
+                selectedState = null
+                selectedCity = null
+                states = emptyList()
+                cities = emptyList()
+                stations = emptyList()
+                currentRadioIndex = -1
+                refreshRadioList()
+                stateSpinner.isEnabled = false
+                stateSpinner.adapter = spinnerAdapter(listOf("Choose state"))
+                citySpinner.isEnabled = false
+                citySpinner.adapter = spinnerAdapter(listOf("All cities"))
+                status.text = if (country == null) "CHOOSE A COUNTRY" else "LOADING STATES"
+                if (country != null) loadStates(country)
+            }
+        }
+        stateSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                val state = if (position > 0) {
+                    parent?.getItemAtPosition(position)?.toString()?.takeIf { it in states }
+                } else {
+                    null
+                }
+                if (state == selectedState) return
                 cityRequestGeneration++
                 stationRequestGeneration++
                 cityTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -1062,16 +1119,22 @@ class MainActivity : Activity() {
                 radioRetryAction = null
                 cityRetryButton.visibility = View.GONE
                 stopPlayback()
-                selectedCountry = country
+                selectedState = state
                 selectedCity = null
                 cities = emptyList()
                 stations = emptyList()
                 currentRadioIndex = -1
                 refreshRadioList()
                 citySpinner.isEnabled = false
-                citySpinner.adapter = spinnerAdapter(listOf("Choose city"))
-                status.text = if (country == null) "CHOOSE A COUNTRY" else "LOADING CITIES"
-                if (country != null) loadCities(country)
+                citySpinner.adapter = spinnerAdapter(listOf("All cities"))
+                val country = selectedCountry
+                if (state != null && country != null) {
+                    val iso = countries.firstOrNull { it.name == country }?.isoCode.orEmpty()
+                    loadCities(country, state, iso)
+                    loadStations(country, state, "")
+                } else if (state == null && country != null) {
+                    status.text = "CHOOSE A STATE"
+                }
             }
         }
         citySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -1099,10 +1162,10 @@ class MainActivity : Activity() {
                 stations = emptyList()
                 currentRadioIndex = -1
                 refreshRadioList()
-                if (city != null && selectedCountry != null) {
-                    loadStations(selectedCountry!!, city)
-                } else if (city == null && selectedCountry != null) {
-                    status.text = "CHOOSE A CITY"
+                val country = selectedCountry
+                val state = selectedState
+                if (country != null && state != null) {
+                    loadStations(country, state, city.orEmpty())
                 }
             }
         }
@@ -1148,12 +1211,15 @@ class MainActivity : Activity() {
     private fun setRadioMode(enabled: Boolean) {
         stopPlayback()
         countryRequestGeneration++
+        stateRequestGeneration++
         cityRequestGeneration++
         stationRequestGeneration++
         countryTimeout?.let { mainHandler.removeCallbacks(it) }
+        stateTimeout?.let { mainHandler.removeCallbacks(it) }
         cityTimeout?.let { mainHandler.removeCallbacks(it) }
         stationTimeout?.let { mainHandler.removeCallbacks(it) }
         countryTimeout = null
+        stateTimeout = null
         stationTimeout = null
         radioRetryAction = null
         cityTimeout = null
@@ -1165,29 +1231,34 @@ class MainActivity : Activity() {
         radioSelectors.visibility = if (enabled) View.VISIBLE else View.GONE
         loadButton.visibility = if (enabled) View.GONE else View.VISIBLE
         repeatButton.visibility = if (enabled) View.GONE else View.VISIBLE
-        libraryHeading.text = if (enabled) "CITY STATIONS" else "YOUR LIBRARY"
+        libraryHeading.text = if (enabled) "RADIO STATIONS" else "YOUR LIBRARY"
         metadata.text = if (enabled) {
-            "Choose a country and city to browse stations."
+            "Choose a country, state, and optional city to browse stations."
         } else {
             "Ready when you are"
         }
         if (enabled) {
             cityRetryButton.visibility = View.GONE
             selectedCountry = null
+            selectedState = null
             selectedCity = null
             countries = emptyList()
+            states = emptyList()
             cities = emptyList()
             stations = emptyList()
             currentRadioIndex = -1
             refreshRadioList()
             countrySpinner.isEnabled = false
+            stateSpinner.isEnabled = false
             citySpinner.isEnabled = false
             countrySpinner.adapter = spinnerAdapter(listOf("Loading countries..."))
-            citySpinner.adapter = spinnerAdapter(listOf("Choose city"))
+            stateSpinner.adapter = spinnerAdapter(listOf("Choose state"))
+            citySpinner.adapter = spinnerAdapter(listOf("All cities"))
             status.text = "LOADING COUNTRIES"
             loadCountries()
         } else {
             selectedCountry = null
+            selectedState = null
             selectedCity = null
             currentRadioIndex = -1
             display.text = "TRACK --\n00:00  /  00:00"
@@ -1261,87 +1332,126 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Loads distinct cities for the selected country without blocking the UI.
-     * @param country Country associated with this request and its eventual result.
+     * Loads distinct states/regions for the selected country without blocking the UI.
      */
-    private fun loadCities(country: String) {
-        val requestId = ++cityRequestGeneration
-        cityTimeout?.let { mainHandler.removeCallbacks(it) }
-        radioRetryAction = { loadCities(country) }
-        cityRetryButton.text = "RETRY CITY SEARCH"
+    private fun loadStates(country: String) {
+        val requestId = ++stateRequestGeneration
+        stateTimeout?.let { mainHandler.removeCallbacks(it) }
+        radioRetryAction = { loadStates(country) }
+        cityRetryButton.text = "RETRY STATE SEARCH"
         countrySpinner.isEnabled = false
+        stateSpinner.isEnabled = false
         citySpinner.isEnabled = false
-        citySpinner.adapter = spinnerAdapter(listOf("Loading cities..."))
+        stateSpinner.adapter = spinnerAdapter(listOf("Loading states..."))
+        citySpinner.adapter = spinnerAdapter(listOf("All cities"))
         cityRetryButton.visibility = View.GONE
-        status.text = "LOADING CITIES"
+        status.text = "LOADING STATES"
         val timeout = Runnable {
-            if (requestId == cityRequestGeneration && isRadioMode && selectedCountry == country) {
-                cityTimeout = null
-                cityRequestGeneration++
+            if (requestId == stateRequestGeneration && isRadioMode && selectedCountry == country) {
+                stateTimeout = null
+                stateRequestGeneration++
                 countrySpinner.isEnabled = true
-                citySpinner.adapter = spinnerAdapter(listOf("City search timed out"))
-                citySpinner.isEnabled = false
+                stateSpinner.adapter = spinnerAdapter(listOf("State search timed out"))
+                stateSpinner.isEnabled = false
                 cityRetryButton.visibility = View.VISIBLE
-                status.text = "CITY SEARCH TIMED OUT · RETRY"
+                status.text = "STATE SEARCH TIMED OUT · RETRY"
             }
         }
-        cityTimeout = timeout
+        stateTimeout = timeout
         mainHandler.postDelayed(timeout, CITY_LOOKUP_TIMEOUT_MS)
         radioWorker.execute {
             var found: List<String>? = null
             var failure: Exception? = null
             try {
-                found = RadioBrowser.cities(country)
+                found = RadioBrowser.states(country)
             } catch (error: Exception) {
                 failure = error
             }
             mainHandler.post {
                 mainHandler.removeCallbacks(timeout)
-                if (cityTimeout === timeout) cityTimeout = null
-                if (requestId != cityRequestGeneration || !isRadioMode || selectedCountry != country) {
+                if (stateTimeout === timeout) stateTimeout = null
+                if (requestId != stateRequestGeneration || !isRadioMode || selectedCountry != country) {
                     return@post
                 }
                 countrySpinner.isEnabled = true
-                cities = found.orEmpty()
+                states = found.orEmpty()
                 if (failure != null) {
-                    citySpinner.adapter = spinnerAdapter(listOf("City search failed"))
-                    citySpinner.isEnabled = false
+                    stateSpinner.adapter = spinnerAdapter(listOf("State search failed"))
+                    stateSpinner.isEnabled = false
                     cityRetryButton.visibility = View.VISIBLE
-                    status.text = failure?.message ?: "COULD NOT LOAD CITIES"
-                } else if (cities.isEmpty()) {
-                    citySpinner.adapter = spinnerAdapter(listOf("No cities found"))
-                    citySpinner.isEnabled = false
+                    status.text = failure?.message ?: "COULD NOT LOAD STATES"
+                } else if (states.isEmpty()) {
+                    stateSpinner.adapter = spinnerAdapter(listOf("No states found"))
+                    stateSpinner.isEnabled = false
                     cityRetryButton.visibility = View.VISIBLE
-                    status.text = "NO CITIES FOUND · RETRY OR CHOOSE ANOTHER COUNTRY"
+                    status.text = "NO STATES FOUND · RETRY OR CHOOSE ANOTHER COUNTRY"
                 } else {
-                    citySpinner.adapter = spinnerAdapter(listOf("Choose city") + cities)
-                    citySpinner.isEnabled = true
+                    stateSpinner.adapter = spinnerAdapter(listOf("Choose state") + states)
+                    stateSpinner.isEnabled = true
                     radioRetryAction = null
-                    status.text = "CHOOSE A CITY"
+                    status.text = "CHOOSE A STATE"
                 }
             }
         }
     }
 
     /**
-     * Loads playable station URLs for the selected country/city pair.
+     * Loads optional city names for the selected country/state without blocking station browsing.
+     */
+    private fun loadCities(country: String, state: String, isoCode: String) {
+        val requestId = ++cityRequestGeneration
+        cityTimeout?.let { mainHandler.removeCallbacks(it) }
+        citySpinner.adapter = spinnerAdapter(listOf("All cities"))
+        citySpinner.isEnabled = true
+        val timeout = Runnable {
+            if (requestId == cityRequestGeneration) {
+                cityTimeout = null
+            }
+        }
+        cityTimeout = timeout
+        mainHandler.postDelayed(timeout, CITY_LOOKUP_TIMEOUT_MS)
+        radioWorker.execute {
+            val found = RadioBrowser.cities(country, state, isoCode)
+            mainHandler.post {
+                mainHandler.removeCallbacks(timeout)
+                if (cityTimeout === timeout) cityTimeout = null
+                if (requestId != cityRequestGeneration || !isRadioMode
+                    || selectedCountry != country || selectedState != state) {
+                    return@post
+                }
+                cities = found
+                if (cities.isNotEmpty()) {
+                    citySpinner.adapter = spinnerAdapter(listOf("All cities") + cities)
+                }
+                citySpinner.isEnabled = true
+            }
+        }
+    }
+
+    /**
+     * Loads playable station URLs for the selected country, state, and optional city.
      * Results are applied only if mode, selection, and request generation still match.
      */
-    private fun loadStations(country: String, city: String) {
+    private fun loadStations(country: String, state: String, city: String) {
         val requestId = ++stationRequestGeneration
         stationTimeout?.let { mainHandler.removeCallbacks(it) }
-        radioRetryAction = { loadStations(country, city) }
+        radioRetryAction = { loadStations(country, state, city) }
         cityRetryButton.text = "RETRY STATION SEARCH"
         cityRetryButton.visibility = View.GONE
         countrySpinner.isEnabled = false
+        stateSpinner.isEnabled = false
         citySpinner.isEnabled = false
         status.text = "SEARCHING STATIONS"
+        val expectedCity = city.ifEmpty { null }
+        val locationLabel = if (city.isEmpty()) "$state, $country" else "$city, $state, $country"
         val timeout = Runnable {
             if (requestId == stationRequestGeneration && isRadioMode
-                && selectedCountry == country && selectedCity == city) {
+                && selectedCountry == country && selectedState == state
+                && selectedCity == expectedCity) {
                 stationTimeout = null
                 stationRequestGeneration++
                 countrySpinner.isEnabled = true
+                stateSpinner.isEnabled = true
                 citySpinner.isEnabled = true
                 cityRetryButton.visibility = View.VISIBLE
                 status.text = "STATION SEARCH TIMED OUT · RETRY"
@@ -1353,7 +1463,7 @@ class MainActivity : Activity() {
             var found: List<RadioStation>? = null
             var failure: Exception? = null
             try {
-                found = RadioBrowser.stations(country, city)
+                found = RadioBrowser.stations(country, state, city)
             } catch (error: Exception) {
                 failure = error
             }
@@ -1361,17 +1471,20 @@ class MainActivity : Activity() {
                 mainHandler.removeCallbacks(timeout)
                 if (stationTimeout === timeout) stationTimeout = null
                 if (requestId != stationRequestGeneration || !isRadioMode
-                    || selectedCountry != country || selectedCity != city) {
+                    || selectedCountry != country || selectedState != state
+                    || selectedCity != expectedCity) {
                     return@post
                 }
                 countrySpinner.isEnabled = true
+                stateSpinner.isEnabled = true
                 citySpinner.isEnabled = true
                 stations = found.orEmpty()
                 if (failure != null || stations.isEmpty()) {
-                    radioRetryAction = { loadStations(country, city) }
+                    radioRetryAction = { loadStations(country, state, city) }
                     cityRetryButton.text = "RETRY STATION SEARCH"
                     cityRetryButton.visibility = View.VISIBLE
-                    status.text = failure?.message ?: "NO PLAYABLE STATIONS FOUND FOR $city"
+                    status.text = failure?.message
+                        ?: "NO PLAYABLE STATIONS FOUND FOR ${city.ifEmpty { state }}"
                     refreshRadioList()
                 } else {
                     currentRadioIndex = -1
@@ -1379,7 +1492,7 @@ class MainActivity : Activity() {
                     radioRetryAction = null
                     cityRetryButton.visibility = View.GONE
                     status.text = "${stations.size} STATIONS · USE SKIP TO TUNE"
-                    metadata.text = "$city, $country"
+                    metadata.text = locationLabel
                 }
             }
         }

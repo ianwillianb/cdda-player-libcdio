@@ -2,68 +2,74 @@
 
 #include "android/app/src/main/cpp/AudioImport.h"
 
-#include <QAudioOutput>
+#include <QActionGroup>
 #include <QAudioDevice>
 #include <QAudioFormat>
 #include <QAudioSink>
-#include <QActionGroup>
+#include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
-#include <QCryptographicHash>
+#include <QDial>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QIODevice>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QLabel>
 #include <QListWidget>
-#include <QListWidgetItem>
-#include <QMediaMetaData>
-#include <QMediaPlayer>
 #include <QMediaDevices>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
+#include <QProcess>
 #include <QPushButton>
 #include <QRandomGenerator>
-#include <QProcess>
 #include <QSet>
 #include <QSettings>
+#include <QSlider>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QWidget>
-#include <QColor>
-#include <QDial>
-#include <QLabel>
-#include <QPainter>
-#include <QSlider>
-#include <QMenu>
-#include <QMouseEvent>
 #include <QtMath>
-#include <QVariant>
 
 namespace
 {
-/** @brief Reads a named theme color, falling back when the theme omits or corrupts it. */
+constexpr int TimerIntervalMs = 33; // ~30 fps smooth FFT and marquee updates.
+
 QColor themeColor(const QJsonObject &theme, const char *name, const QColor &fallback)
 {
     const QColor color(theme.value(QLatin1String(name)).toString());
     return color.isValid() ? color : fallback;
 }
 
-/** @brief Creates a consistently sized, named receiver control button. */
+QColor blendColors(const QColor &a, const QColor &b, qreal t)
+{
+    const qreal clamped = qBound(0.0, t, 1.0);
+    return QColor(
+        qRound(a.red() + (b.red() - a.red()) * clamped),
+        qRound(a.green() + (b.green() - a.green()) * clamped),
+        qRound(a.blue() + (b.blue() - a.blue()) * clamped),
+        qRound(a.alpha() + (b.alpha() - a.alpha()) * clamped)
+    );
+}
+
 QPushButton *makeButton(const QString &text, const QString &name, QWidget *parent)
 {
     auto *button = new QPushButton(text, parent);
     button->setObjectName(name);
-    button->setMinimumSize(76, 48);
     button->setCursor(Qt::PointingHandCursor);
     return button;
 }
@@ -71,9 +77,6 @@ QPushButton *makeButton(const QString &text, const QString &name, QWidget *paren
 
 /**
  * @brief Paints the outer receiver chassis with a brushed-metal finish.
- *
- * This widget paints its own opaque background so the subtle horizontal grain
- * and corner screws remain consistent beneath child controls and on resize.
  */
 class ReceiverPanel final : public QWidget
 {
@@ -101,12 +104,11 @@ protected:
         gradient.setColorAt(1, QColor(theme_.value("panelBottom").toString("#1b1c1c")));
         painter.fillRect(area, gradient);
 
-        // Alternating translucent lines add a low-contrast brushed-metal grain.
         const QColor edge(theme_.value("border").toString("#786342"));
         for (int y = 0; y < height(); y += 3)
         {
-            QColor grain = (y % 2 == 0) ? QColor(255, 255, 255, 10)
-                                        : QColor(0, 0, 0, 12);
+            const QColor grain = (y % 2 == 0) ? QColor(255, 255, 255, 9)
+                                              : QColor(0, 0, 0, 12);
             painter.setPen(grain);
             painter.drawLine(0, y, width(), y);
         }
@@ -114,7 +116,7 @@ protected:
         painter.setPen(QPen(edge, 1));
         painter.drawRect(rect().adjusted(1, 1, -2, -2));
 
-        const qreal radius = qMin(width(), height()) * 0.012;
+        const qreal radius = qBound(4.0, qMin(width(), height()) * 0.012, 7.5);
         const qreal offset = radius * 2.2;
         const QPointF screws[] = {
             {offset, offset}, {width() - offset, offset},
@@ -140,74 +142,6 @@ private:
 
 namespace
 {
-/** @brief Draws the small themed compact-disc illustration used by the track card. */
-class DiscArt final : public QWidget
-{
-public:
-    explicit DiscArt(QWidget *parent = nullptr)
-        : QWidget(parent)
-    {
-        setMinimumSize(74, 74);
-        setMaximumSize(74, 74);
-    }
-
-    void setAccent(const QColor &accent)
-    {
-        accent_ = accent;
-        update();
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        const QPointF center = rect().center();
-        const qreal radius = qMin(width(), height()) * 0.44;
-        QRadialGradient metal(center - QPointF(radius * 0.3, radius * 0.35),
-                              radius * 1.7);
-        metal.setColorAt(0, Qt::white);
-        metal.setColorAt(0.55, QColor("#b4b8b5"));
-        metal.setColorAt(1, QColor("#4e5353"));
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(metal);
-        painter.drawEllipse(center, radius, radius);
-        // Fine concentric rings suggest reflective optical-disc grooves.
-        painter.setPen(QPen(QColor(54, 58, 57, 115), radius * 0.012));
-        for (int ring = 1; ring <= 7; ++ring)
-        {
-            const qreal ringRadius = radius * (0.42 + ring * 0.065);
-            painter.drawEllipse(center, ringRadius, ringRadius);
-        }
-        QColor tint = property("accent").value<QColor>();
-        if (!tint.isValid())
-        {
-            tint = accent_;
-        }
-        tint.setAlpha(68);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(tint);
-        painter.drawEllipse(center, radius * 0.96, radius * 0.96);
-        QRadialGradient hub(center, radius * 0.27);
-        hub.setColorAt(0, QColor("#787c79"));
-        hub.setColorAt(1, QColor("#1e201f"));
-        painter.setBrush(hub);
-        painter.drawEllipse(center, radius * 0.27, radius * 0.27);
-        painter.setBrush(QColor("#090a0a"));
-        painter.drawEllipse(center, radius * 0.075, radius * 0.075);
-    }
-
-private:
-    QColor accent_ = QColor("#e3a64d");
-};
-
-/**
- * @brief Receiver-style volume dial with a custom 270-degree interactive arc.
- *
- * QDial supplies keyboard and accessibility behavior; these mouse handlers
- * map a pointer angle onto the visible arc so the control stays aligned with
- * its custom-painted tick marks.
- */
 class ReceiverVolumeDial final : public QDial
 {
 public:
@@ -303,7 +237,6 @@ private:
         {
             angle += 360.0;
         }
-        // The dial occupies the 135..405 degree arc; clamp its dead zone to an endpoint.
         qreal offset = angle - 135.0 + 360.0;
         if (offset >= 360.0)
         {
@@ -318,17 +251,32 @@ private:
 
 CdDisplay::CdDisplay(QWidget *parent)
     : QWidget(parent)
+    , levels_(SpectrumAnalyzer::BandCount, 0.0f)
+    , peaks_(SpectrumAnalyzer::BandCount, 0.0f)
 {
-    setMinimumSize(440, 138);
+    setMinimumSize(440, 224);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+}
+
+QSize CdDisplay::sizeHint() const
+{
+    return QSize(680, 224);
+}
+
+QSize CdDisplay::minimumSizeHint() const
+{
+    return QSize(440, 224);
 }
 
 void CdDisplay::setPlaybackInfo(int track, int elapsed, int total, const QString &state)
 {
     track_ = track;
-    elapsed_ = elapsed;
+    elapsed_ = qMax(0, elapsed);
     total_ = total;
-    state_ = state;
+    if (!state.isEmpty())
+    {
+        state_ = state;
+    }
     update();
 }
 
@@ -338,119 +286,384 @@ void CdDisplay::setState(const QString &state)
     update();
 }
 
+void CdDisplay::setSourceLabel(const QString &label)
+{
+    sourceLabel_ = label;
+    update();
+}
+
+void CdDisplay::setTrackInfo(const QString &title, const QString &detail, const QString &format)
+{
+    if (title_ != title || detail_ != detail || format_ != format)
+    {
+        title_ = title;
+        detail_ = detail;
+        format_ = format;
+        marqueeTimeMs_ = 0.0;
+        update();
+    }
+}
+
+void CdDisplay::setLiveMode(bool live)
+{
+    live_ = live;
+    update();
+}
+
+void CdDisplay::setSpectrum(const QVector<float> &levels, const QVector<float> &peaks)
+{
+    levels_ = levels;
+    peaks_ = peaks;
+    update();
+}
+
 void CdDisplay::setTheme(const QJsonObject &theme)
 {
     theme_ = theme;
     update();
 }
 
+bool CdDisplay::advanceMarquee(int deltaMs)
+{
+    marqueeTimeMs_ += deltaMs;
+    const int innerW = qMax(140, width() - 280);
+    QFont titleFont("sans-serif");
+    titleFont.setPixelSize(18);
+    titleFont.setWeight(QFont::Bold);
+    QFont detailFont("sans-serif");
+    detailFont.setPixelSize(12);
+    detailFont.setWeight(QFont::Medium);
+    QFont formatFont("sans-serif");
+    formatFont.setPixelSize(10);
+    formatFont.setWeight(QFont::DemiBold);
+    formatFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
+
+    const bool overflows =
+        QFontMetrics(titleFont).horizontalAdvance(title_) > innerW
+        || QFontMetrics(detailFont).horizontalAdvance(detail_) > innerW
+        || QFontMetrics(formatFont).horizontalAdvance(format_.toUpper()) > innerW;
+    if (overflows && marqueeTimeMs_ > 1200.0)
+    {
+        update();
+        return true;
+    }
+    return false;
+}
+
+void CdDisplay::drawMarqueeText(QPainter &painter, const QRect &rect, const QFont &font,
+                                const QColor &color, const QString &text, qreal timeMs)
+{
+    if (text.isEmpty() || rect.width() <= 0)
+    {
+        return;
+    }
+    painter.save();
+    painter.setClipRect(rect);
+    painter.setFont(font);
+    painter.setPen(color);
+
+    const QFontMetrics fm(font);
+    const int textWidth = fm.horizontalAdvance(text);
+    if (textWidth <= rect.width())
+    {
+        painter.drawText(rect, Qt::AlignLeft | Qt::AlignVCenter, text);
+        painter.restore();
+        return;
+    }
+
+    const QString spacer = "     ·     ";
+    const int loopWidth = textWidth + fm.horizontalAdvance(spacer);
+    constexpr qreal holdMs = 1300.0;
+    constexpr qreal speedPxPerMs = 0.036; // Smooth ~36 px/s VFD roll.
+    qreal scroll = 0.0;
+    if (timeMs > holdMs && loopWidth > 0)
+    {
+        scroll = std::fmod((timeMs - holdMs) * speedPxPerMs, static_cast<qreal>(loopWidth));
+    }
+    const int x = rect.left() - qRound(scroll);
+    painter.drawText(QRect(x, rect.top(), loopWidth * 2, rect.height()),
+                     Qt::AlignLeft | Qt::AlignVCenter,
+                     text + spacer + text);
+    painter.restore();
+}
+
 void CdDisplay::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
+
+    // Outer recessed bezel.
     const QRect frame = rect().adjusted(1, 1, -1, -1);
     const QColor border = themeColor(theme_, "border", QColor("#54544e"));
+    const QColor accent = themeColor(theme_, "accent", QColor("#b8e88d"));
+    const QColor lcd = themeColor(theme_, "lcdText", QColor("#c4e39e"));
     painter.setPen(QPen(border, 1));
-    painter.setBrush(themeColor(theme_, "panelBottom", QColor("#8c8b83")));
-    painter.drawRoundedRect(frame, 6, 6);
+    painter.setBrush(themeColor(theme_, "panelBottom", QColor("#181a1c")));
+    painter.drawRoundedRect(frame, 8, 8);
 
-    const QRect glass = frame.adjusted(9, 9, -9, -9);
+    // Dark VFD glass cavity.
+    const QRect glass = frame.adjusted(8, 8, -8, -8);
     QLinearGradient glassShade(glass.topLeft(), glass.bottomLeft());
-    glassShade.setColorAt(0.0, themeColor(theme_, "lcdTop", QColor("#18221c")));
-    glassShade.setColorAt(0.45, themeColor(theme_, "lcdBottom", QColor("#0e1712")));
-    glassShade.setColorAt(1.0, themeColor(theme_, "lcdBottom", QColor("#101a14")));
+    glassShade.setColorAt(0.0, themeColor(theme_, "lcdTop", QColor("#121a20")));
+    glassShade.setColorAt(0.55, themeColor(theme_, "lcdBottom", QColor("#070b0f")));
+    glassShade.setColorAt(1.0, themeColor(theme_, "lcdBottom", QColor("#05080b")));
     painter.setPen(QPen(border.darker(150), 1));
     painter.setBrush(glassShade);
-    painter.drawRoundedRect(glass, 3, 3);
-    QColor lcd = themeColor(theme_, "lcdText", QColor("#c4e39e"));
-    QColor reflection = lcd;
-    reflection.setAlpha(25);
+    painter.drawRoundedRect(glass, 5, 5);
+
+    // Faint phosphor scanlines for authentic vacuum-fluorescent depth.
+    QColor scanline = lcd;
+    scanline.setAlpha(12);
+    painter.setPen(QPen(scanline, 1));
+    for (int y = glass.top() + 3; y < glass.bottom() - 2; y += 3)
+    {
+        painter.drawLine(glass.left() + 2, y, glass.right() - 2, y);
+    }
+
+    // Subtle glass top specular highlight.
+    QColor reflection(255, 255, 255, 28);
     painter.setPen(QPen(reflection, 1));
-    painter.drawLine(glass.left() + 8, glass.top() + 2,
-                     glass.right() - 8, glass.top() + 2);
+    painter.drawLine(glass.left() + 10, glass.top() + 2,
+                     glass.right() - 10, glass.top() + 2);
 
-    painter.setPen(lcd);
-    QFont labelFont("sans-serif", 8, QFont::DemiBold);
-    labelFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.4);
-    painter.setFont(labelFont);
-    painter.drawText(QRect(glass.left() + 18, glass.top() + 11, 220, 16),
-                     Qt::AlignLeft, "NOW PLAYING  ·  CD-01");
+    // Fonts.
+    QFont labelFont("sans-serif");
+    labelFont.setPixelSize(10);
+    labelFont.setWeight(QFont::DemiBold);
+    labelFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.3);
 
-    QFont digits("monospace", 30, QFont::DemiBold);
-    digits.setStyleHint(QFont::TypeWriter);
-    painter.setFont(digits);
-    const QString trackText = track_ > 0
-                                  ? QString("%1").arg(track_, 02, 10, QChar('0'))
-                                  : QString("--");
-    painter.drawText(QRect(glass.left() + 145, glass.top() + 24, 110, 50),
-                     Qt::AlignLeft | Qt::AlignVCenter, trackText);
-    painter.setFont(labelFont);
-    painter.drawText(QRect(glass.left() + 145, glass.top() + 12, 90, 16),
-                     Qt::AlignLeft, "TRACK");
-    painter.drawText(QRect(glass.left() + 145, glass.top() + 74, 100, 16),
-                     Qt::AlignLeft, "ELAPSED");
-    painter.drawText(QRect(glass.left() + 285, glass.top() + 74, 120, 16),
-                     Qt::AlignLeft, "REMAINING");
-    QFont timeFont("monospace", 20, QFont::DemiBold);
+    QFont stateFont("sans-serif");
+    stateFont.setPixelSize(10);
+    stateFont.setWeight(QFont::Bold);
+    stateFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
+
+    QFont titleFont("sans-serif");
+    titleFont.setPixelSize(18);
+    titleFont.setWeight(QFont::Bold);
+
+    QFont detailFont("sans-serif");
+    detailFont.setPixelSize(12);
+    detailFont.setWeight(QFont::Medium);
+
+    QFont formatFont("sans-serif");
+    formatFont.setPixelSize(10);
+    formatFont.setWeight(QFont::DemiBold);
+    formatFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
+
+    QFont trackDigits("monospace");
+    trackDigits.setPixelSize(34);
+    trackDigits.setWeight(QFont::DemiBold);
+    trackDigits.setStyleHint(QFont::TypeWriter);
+
+    QFont timeFont("monospace");
+    timeFont.setPixelSize(22);
+    timeFont.setWeight(QFont::DemiBold);
     timeFont.setStyleHint(QFont::TypeWriter);
-    painter.setFont(timeFont);
-    painter.drawText(QRect(glass.left() + 145, glass.top() + 88, 125, 30),
-                     Qt::AlignLeft | Qt::AlignVCenter, MainWindow::formatTime(elapsed_));
-    // Remaining time is derived from the same authoritative elapsed/total snapshot.
-    painter.drawText(QRect(glass.left() + 285, glass.top() + 88, 125, 30),
-                     Qt::AlignLeft | Qt::AlignVCenter,
-                     MainWindow::formatTime(qMax(0, total_ - elapsed_)));
 
-    const QColor accent = themeColor(theme_, "accent", QColor("#b8e88d"));
+    QFont freqFont("sans-serif");
+    freqFont.setPixelSize(8);
+    freqFont.setWeight(QFont::DemiBold);
+    freqFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.6);
+
+    const int padX = 16;
+    const int leftX = glass.left() + padX;
+    const int rightX = glass.right() - padX;
+
+    // Row 1: Header source label + glowing state badge.
     const bool active = state_.compare("Playing", Qt::CaseInsensitive) == 0
                      || state_.compare("ON AIR", Qt::CaseInsensitive) == 0;
-    const int bars = 12;
-    const int gap = 3;
-    const int barWidth = 6;
-    const int segmentGap = 2;
-    const int segmentHeight = 5;
-    const int spectrumLeft = glass.left() + 18;
-    const int spectrumBottom = glass.top() + 108;
-    for (int bar = 0; bar < bars; ++bar)
+    const QColor indicator = active ? accent
+                           : state_.compare("CONNECTING", Qt::CaseInsensitive) == 0 ? lcd
+                           : state_.compare("ERROR", Qt::CaseInsensitive) == 0 ? QColor("#ff5f56")
+                                                                                : QColor("#6e7885");
+    const QString stateText = state_.toUpper();
+    const QFontMetrics stateMetrics(stateFont);
+    const int dotSize = 7;
+    const int dotGap = 7;
+    const int badgePadX = 9;
+    const int stateWidth = badgePadX * 2 + dotSize + dotGap + stateMetrics.horizontalAdvance(stateText) + 2;
+    const int topY = glass.top() + 9;
+    const int topH = 20;
+    const QRect badgeRect(rightX - stateWidth, topY, stateWidth, topH);
+
+    QColor badgeBg = indicator;
+    badgeBg.setAlpha(30);
+    QColor badgeBorder = indicator;
+    badgeBorder.setAlpha(115);
+    painter.setBrush(badgeBg);
+    painter.setPen(QPen(badgeBorder, 1));
+    painter.drawRoundedRect(badgeRect, 10, 10);
+
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(indicator);
+    painter.drawEllipse(QRect(badgeRect.left() + badgePadX, badgeRect.top() + (topH - dotSize) / 2,
+                              dotSize, dotSize));
+    painter.setFont(stateFont);
+    painter.setPen(lcd);
+    painter.drawText(badgeRect.adjusted(badgePadX + dotSize + dotGap, 0, -badgePadX + 1, 0),
+                     Qt::AlignRight | Qt::AlignVCenter, stateText);
+
+    QColor dimLcd = lcd;
+    dimLcd.setAlpha(185);
+    painter.setFont(labelFont);
+    painter.setPen(dimLcd);
+    const int srcMaxW = qMax(0, badgeRect.left() - leftX - 12);
+    painter.drawText(QRect(leftX, topY, srcMaxW, topH),
+                     Qt::AlignLeft | Qt::AlignVCenter, sourceLabel_.toUpper());
+
+    // Hairline divider under header.
+    QColor divider = lcd;
+    divider.setAlpha(28);
+    painter.setPen(QPen(divider, 1));
+    painter.drawLine(leftX, glass.top() + 34, rightX, glass.top() + 34);
+
+    // Row 2: Unified track readout (Track # | Marquee Info | Elapsed / Remaining or LIVE).
+    const int row2Top = glass.top() + 40;
+    const int trackColW = 68;
+    const int timersColW = 186;
+    const int colGap = 16;
+
+    // Left: Track number.
+    painter.setFont(labelFont);
+    painter.setPen(dimLcd);
+    painter.drawText(QRect(leftX, row2Top, trackColW, 14), Qt::AlignLeft | Qt::AlignVCenter,
+                     live_ ? "CH" : "TRACK");
+    painter.setFont(trackDigits);
+    painter.setPen(lcd);
+    const QString trackText = track_ > 0
+                                  ? QString("%1").arg(track_, 2, 10, QChar('0'))
+                                  : QString("--");
+    painter.drawText(QRect(leftX, row2Top + 16, trackColW, 44),
+                     Qt::AlignLeft | Qt::AlignVCenter, trackText);
+
+    // Subtle vertical separators.
+    const int infoLeft = leftX + trackColW + colGap;
+    const int timersLeft = rightX - timersColW;
+    const int infoRight = timersLeft - colGap;
+    painter.setPen(QPen(divider, 1));
+    painter.drawLine(leftX + trackColW + colGap / 2, row2Top + 4,
+                     leftX + trackColW + colGap / 2, row2Top + 60);
+    painter.drawLine(timersLeft - colGap / 2, row2Top + 4,
+                     timersLeft - colGap / 2, row2Top + 60);
+
+    // Center: Marquee-scrolling Title, Detail, Format.
+    const int infoW = qMax(0, infoRight - infoLeft);
+    drawMarqueeText(painter, QRect(infoLeft, row2Top + 2, infoW, 24),
+                    titleFont, lcd, title_, marqueeTimeMs_);
+    QColor detailColor = lcd;
+    detailColor.setAlpha(205);
+    drawMarqueeText(painter, QRect(infoLeft, row2Top + 27, infoW, 18),
+                    detailFont, detailColor, detail_, marqueeTimeMs_);
+    QColor formatColor = accent;
+    formatColor.setAlpha(220);
+    drawMarqueeText(painter, QRect(infoLeft, row2Top + 47, infoW, 14),
+                    formatFont, formatColor, format_.toUpper(), marqueeTimeMs_);
+
+    // Right: Elapsed & Remaining (or LIVE).
+    const int halfTimers = timersColW / 2;
+    painter.setFont(labelFont);
+    painter.setPen(dimLcd);
+    painter.drawText(QRect(timersLeft, row2Top, halfTimers, 14),
+                     Qt::AlignLeft | Qt::AlignVCenter, "ELAPSED");
+    painter.drawText(QRect(timersLeft + halfTimers, row2Top, halfTimers, 14),
+                     Qt::AlignLeft | Qt::AlignVCenter, live_ ? "STREAM" : "REMAIN");
+
+    painter.setFont(timeFont);
+    painter.setPen(lcd);
+    painter.drawText(QRect(timersLeft, row2Top + 18, halfTimers, 38),
+                     Qt::AlignLeft | Qt::AlignVCenter, MainWindow::formatTime(elapsed_));
+    if (live_)
     {
-        const qreal wave = active
-                               ? (0.5 + 0.5 * qSin(elapsed_ * 0.35 + bar * 0.82))
-                               : 0.2 + 0.08 * (bar % 3);
-        const int litSegments = 2 + static_cast<int>(wave * 6);
-        for (int segment = 0; segment < 9; ++segment)
+        painter.setPen(active ? accent : dimLcd);
+        painter.drawText(QRect(timersLeft + halfTimers, row2Top + 18, halfTimers, 38),
+                         Qt::AlignLeft | Qt::AlignVCenter, "LIVE");
+    }
+    else
+    {
+        painter.setPen(lcd);
+        const int remain = total_ > 0 ? qMax(0, total_ - elapsed_) : 0;
+        painter.drawText(QRect(timersLeft + halfTimers, row2Top + 18, halfTimers, 38),
+                         Qt::AlignLeft | Qt::AlignVCenter, MainWindow::formatTime(remain));
+    }
+
+    // Hairline divider above FFT spectrum.
+    const int chartDividerY = glass.top() + 112;
+    painter.setPen(QPen(divider, 1));
+    painter.drawLine(leftX, chartDividerY, rightX, chartDividerY);
+
+    // Row 3: Full-width 24-band real-time FFT spectrum analyzer with peak-hold caps.
+    const int bands = SpectrumAnalyzer::BandCount;
+    const int chartTop = chartDividerY + 10;
+    const int chartBottom = glass.bottom() - 20;
+    const int chartHeight = qMax(36, chartBottom - chartTop);
+    const int chartWidth = rightX - leftX;
+    const int barGap = 4;
+    const int barWidth = qMax(4, (chartWidth - (bands - 1) * barGap) / bands);
+    const int totalBarsWidth = bands * barWidth + (bands - 1) * barGap;
+    const int chartLeft = leftX + (chartWidth - totalBarsWidth) / 2;
+    const int segments = 12;
+    const int segGap = 2;
+    const qreal segHeight = qMax(2.0, (chartHeight - (segments - 1) * segGap) / static_cast<qreal>(segments));
+
+    QColor unlitSeg = lcd;
+    unlitSeg.setAlpha(22);
+
+    for (int band = 0; band < bands; ++band)
+    {
+        const float level = band < levels_.size() ? qBound(0.0f, levels_[band], 1.0f) : 0.0f;
+        const float peak = band < peaks_.size() ? qBound(0.0f, peaks_[band], 1.0f) : 0.0f;
+        const int litCount = qRound(level * segments);
+        const int peakIdx = peak > 0.02f ? qBound(0, static_cast<int>(peak * segments) - 1, segments - 1) : -1;
+        const int bx = chartLeft + band * (barWidth + barGap);
+
+        for (int seg = 0; seg < segments; ++seg)
         {
+            const qreal sy = chartBottom - (seg + 1) * segHeight - seg * segGap;
+            const QRectF segRect(bx, sy, barWidth, segHeight);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(segment < litSegments
-                                 ? accent : QColor(accent.red(), accent.green(),
-                                                   accent.blue(), 100));
-            const int y = spectrumBottom - (segment + 1) * (segmentHeight + segmentGap);
-            painter.drawRoundedRect(QRect(spectrumLeft + bar * (barWidth + gap), y,
-                                          barWidth, segmentHeight), 1.5, 1.5);
+            if (seg < litCount)
+            {
+                const qreal ratio = static_cast<qreal>(seg) / qMax(1, segments - 1);
+                painter.setBrush(blendColors(accent, lcd, ratio * 0.72));
+                painter.drawRoundedRect(segRect, 1.5, 1.5);
+            }
+            else if (seg == peakIdx)
+            {
+                QColor peakColor = lcd;
+                peakColor.setAlpha(230);
+                painter.setBrush(peakColor);
+                painter.drawRoundedRect(segRect, 1.5, 1.5);
+            }
+            else
+            {
+                painter.setBrush(unlitSeg);
+                painter.drawRoundedRect(segRect, 1.5, 1.5);
+            }
         }
     }
 
-    QFont stateFont("sans-serif", 9, QFont::DemiBold);
-    stateFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
-    painter.setFont(stateFont);
-    const QRect stateRect(glass.right() - 142, glass.top() + 14, 118, 18);
-    const QColor indicator = active
-                                 ? accent
-                             : state_ == "ERROR" ? QColor("#f07e62")
-                                                 : QColor("#79836d");
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(indicator);
-    painter.drawEllipse(QRect(stateRect.left(), stateRect.top() + 4, 8, 8));
-    painter.setPen(lcd);
-    painter.setBrush(Qt::NoBrush);
-    painter.drawText(stateRect.adjusted(14, 0, 0, 0),
-                     Qt::AlignRight | Qt::AlignVCenter, state_.toUpper());
+    // Frequency scale labels along the bottom glass edge.
+    static const struct { int band; const char *label; } freqMarks[] = {
+        {0, "45"}, {4, "120"}, {8, "320"}, {12, "850"},
+        {16, "2.2k"}, {20, "6k"}, {23, "16k"}
+    };
+    QColor freqColor = lcd;
+    freqColor.setAlpha(125);
+    painter.setFont(freqFont);
+    painter.setPen(freqColor);
+    for (const auto &mark : freqMarks)
+    {
+        const int cx = chartLeft + mark.band * (barWidth + barGap) + barWidth / 2;
+        painter.drawText(QRect(cx - 18, chartBottom + 4, 36, 12),
+                         Qt::AlignCenter, QLatin1String(mark.label));
+    }
 }
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowTitle("NOVA · Digital Audio System");
-    setMinimumSize(720, 760);
+    setMinimumSize(720, 748);
 
     QFile themeFile(":/themes.json");
     if (!themeFile.open(QIODevice::ReadOnly))
@@ -466,8 +679,8 @@ MainWindow::MainWindow(QWidget *parent)
     panel_ = new ReceiverPanel(this);
     panel_->setObjectName("panel");
     auto *layout = new QVBoxLayout(panel_);
-    layout->setContentsMargins(22, 16, 22, 14);
-    layout->setSpacing(9);
+    layout->setContentsMargins(20, 12, 20, 10);
+    layout->setSpacing(6);
 
     auto *header = new QHBoxLayout;
     auto *emblem = new QLabel("N", panel_);
@@ -495,13 +708,25 @@ MainWindow::MainWindow(QWidget *parent)
     header->addWidget(themeSelector_);
     layout->addLayout(header);
 
+    // Unified Vacuum Fluorescent Display (replaces separate track card & metadata label).
     display_ = new CdDisplay(panel_);
     layout->addWidget(display_);
 
-    metadata_ = new QLabel("Ready when you are", panel_);
-    metadata_->setObjectName("metadata");
-    metadata_->setMinimumHeight(20);
-    layout->addWidget(metadata_);
+    // Slim integrated seek bar right under the VFD.
+    auto *timelineRow = new QHBoxLayout;
+    timelineRow->setContentsMargins(4, 0, 4, 2);
+    timelineRow->setSpacing(8);
+    elapsed_ = new QLabel("00:00", panel_);
+    elapsed_->setObjectName("timelineLabel");
+    duration_ = new QLabel("00:00", panel_);
+    duration_->setObjectName("timelineLabel");
+    positionSlider_ = new QSlider(Qt::Horizontal, panel_);
+    positionSlider_->setRange(0, 1000);
+    positionSlider_->setEnabled(false);
+    timelineRow->addWidget(elapsed_);
+    timelineRow->addWidget(positionSlider_, 1);
+    timelineRow->addWidget(duration_);
+    layout->addLayout(timelineRow);
 
     auto *sourceRow = new QHBoxLayout;
     modeButton_ = makeButton("OPEN INTERNET RADIO", "featureButton", panel_);
@@ -510,51 +735,43 @@ MainWindow::MainWindow(QWidget *parent)
     sourceRow->addWidget(loadAudio_, 1);
     layout->addLayout(sourceRow);
 
-    auto *radioRow = new QHBoxLayout;
-    countrySelector_ = new QComboBox(panel_);
-    citySelector_ = new QComboBox(panel_);
+    radioSelectors_ = new QWidget(panel_);
+    auto *radioRow = new QHBoxLayout(radioSelectors_);
+    radioRow->setContentsMargins(0, 0, 0, 0);
+    radioRow->setSpacing(6);
+    countrySelector_ = new QComboBox(radioSelectors_);
+    stateSelector_ = new QComboBox(radioSelectors_);
+    citySelector_ = new QComboBox(radioSelectors_);
+    for (QComboBox *selector : {countrySelector_, stateSelector_, citySelector_})
+    {
+        selector->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        selector->setMinimumContentsLength(10);
+    }
     countrySelector_->addItem("Select country");
-    citySelector_->addItem("Select city");
+    stateSelector_->addItem("Select state");
+    stateSelector_->setEnabled(false);
+    citySelector_->addItem("All cities");
     citySelector_->setEnabled(false);
-    radioRow->addWidget(countrySelector_, 1);
-    radioRow->addWidget(citySelector_, 1);
-    layout->addLayout(radioRow);
+    auto makeRadioField = [this](const QString &labelText, QComboBox *selector) {
+        auto *box = new QWidget(radioSelectors_);
+        auto *col = new QVBoxLayout(box);
+        col->setContentsMargins(0, 0, 0, 0);
+        col->setSpacing(2);
+        auto *lbl = new QLabel(labelText, box);
+        lbl->setObjectName("productMark");
+        col->addWidget(lbl);
+        col->addWidget(selector);
+        return box;
+    };
+    radioRow->addWidget(makeRadioField("COUNTRY", countrySelector_), 1);
+    radioRow->addWidget(makeRadioField("STATE", stateSelector_), 1);
+    radioRow->addWidget(makeRadioField("CITY", citySelector_), 1);
+    radioSelectors_->hide();
+    layout->addWidget(radioSelectors_);
 
     radioRetry_ = makeButton("RETRY RADIO SEARCH", "featureButton", panel_);
     radioRetry_->hide();
     layout->addWidget(radioRetry_);
-
-    auto *trackCard = new QWidget(panel_);
-    trackCard->setObjectName("trackCard");
-    auto *trackLayout = new QHBoxLayout(trackCard);
-    trackLayout->setContentsMargins(12, 8, 12, 8);
-    trackLayout->setSpacing(12);
-    auto *discArt = new DiscArt(trackCard);
-    discArt->setObjectName("discArt");
-    trackLayout->addWidget(discArt);
-    auto *trackInfo = new QVBoxLayout;
-    trackInfo->setSpacing(2);
-    trackTitle_ = new QLabel("Nothing playing", trackCard);
-    trackTitle_->setObjectName("trackTitle");
-    trackDetail_ = new QLabel("Select a track or station", trackCard);
-    trackDetail_->setObjectName("trackDetail");
-    trackFormat_ = new QLabel("DIGITAL AUDIO", trackCard);
-    trackFormat_->setObjectName("trackFormat");
-    auto *timeline = new QHBoxLayout;
-    elapsed_ = new QLabel("00:00", trackCard);
-    duration_ = new QLabel("00:00", trackCard);
-    positionSlider_ = new QSlider(Qt::Horizontal, trackCard);
-    positionSlider_->setRange(0, 1000);
-    positionSlider_->setEnabled(false);
-    timeline->addWidget(elapsed_);
-    timeline->addWidget(positionSlider_, 1);
-    timeline->addWidget(duration_);
-    trackInfo->addWidget(trackTitle_);
-    trackInfo->addWidget(trackDetail_);
-    trackInfo->addWidget(trackFormat_);
-    trackInfo->addLayout(timeline);
-    trackLayout->addLayout(trackInfo, 1);
-    layout->addWidget(trackCard);
 
     auto *libraryHeader = new QHBoxLayout;
     libraryHeading_ = new QLabel("YOUR LIBRARY", panel_);
@@ -569,7 +786,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     playlist_ = new QListWidget(panel_);
     playlist_->setObjectName("playlist");
-    playlist_->setMinimumHeight(130);
+    playlist_->setMinimumHeight(100);
     playlist_->setAlternatingRowColors(true);
     layout->addWidget(playlist_, 1);
 
@@ -599,6 +816,8 @@ MainWindow::MainWindow(QWidget *parent)
     volumeDial_ = new ReceiverVolumeDial(panel_);
     volumeDial_->setRange(0, 100);
     volumeDial_->setValue(72);
+    volumeDial_->setMinimumSize(82, 82);
+    volumeDial_->setMaximumSize(96, 96);
     volumeDial_->setNotchesVisible(true);
     volumeDial_->setWrapping(false);
     volumeDial_->setObjectName("volumeDial");
@@ -611,7 +830,7 @@ MainWindow::MainWindow(QWidget *parent)
     volumeLabel->setObjectName("productMark");
     volumeLabel->setAlignment(Qt::AlignCenter);
     volumeColumn->addWidget(volumeLabel);
-    volumeColumn->addWidget(volumeDial_, 1, Qt::AlignCenter);
+    volumeColumn->addWidget(volumeDial_, 0, Qt::AlignCenter);
     volumeColumn->addWidget(volumeValue_, 0, Qt::AlignCenter);
     auto *controlDeck = new QHBoxLayout;
     controlDeck->addLayout(controlColumn, 1);
@@ -620,13 +839,53 @@ MainWindow::MainWindow(QWidget *parent)
 
     status_ = new QLabel("READY", panel_);
     status_->setObjectName("status");
+    status_->setMinimumHeight(20);
+    status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     layout->addWidget(status_);
     setCentralWidget(panel_);
 
-    mediaPlayer_ = new QMediaPlayer(this);
-    audioOutput_ = new QAudioOutput(this);
-    mediaPlayer_->setAudioOutput(audioOutput_);
     network_ = new QNetworkAccessManager(this);
+
+    renderTimer_ = new QTimer(this);
+    renderTimer_->setInterval(TimerIntervalMs);
+    connect(renderTimer_, &QTimer::timeout, this, [this] {
+        if (sourceMode_ != SourceMode::Disc)
+        {
+            pumpPcmAudio();
+            const bool isPlaying = pcmActive_ && !pcmPaused_ && pcmAudioSink_
+                                && pcmAudioSink_->state() == QAudio::ActiveState;
+            spectrum_.compute(isPlaying);
+            display_->setSpectrum(spectrum_.levels(), spectrum_.peaks());
+            if (pcmAudioSink_ && (pcmActive_ || pcmPaused_))
+            {
+                const qint64 playedMs = pcmAudioSink_->processedUSecs() / 1000;
+                const qint64 totalElapsedMs = pcmIsLive_ ? playedMs : (localSeekBaseMs_ + playedMs);
+                const int elapsedSec = static_cast<int>(totalElapsedMs / 1000);
+                if (elapsedSec != lastDisplayedSecond_)
+                {
+                    lastDisplayedSecond_ = elapsedSec;
+                    const int totalSec = pcmIsLive_ ? -1 : static_cast<int>(localDurationMs_ / 1000);
+                    const int trackNum = pcmIsLive_ ? (radioIndex_ + 1) : (currentLocalIndex_ + 1);
+                    display_->setPlaybackInfo(trackNum, elapsedSec, totalSec,
+                                              pcmPaused_ ? "Paused"
+                                                         : (pcmIsLive_ ? "ON AIR" : "Playing"));
+                    elapsed_->setText(formatTime(elapsedSec));
+                    if (!pcmIsLive_ && localDurationMs_ > 0 && !positionSlider_->isSliderDown())
+                    {
+                        positionSlider_->setValue(static_cast<int>(
+                            qMin(totalElapsedMs, localDurationMs_) * 1000 / localDurationMs_));
+                    }
+                }
+            }
+        }
+        else if (!playing_)
+        {
+            spectrum_.compute(false);
+            display_->setSpectrum(spectrum_.levels(), spectrum_.peaks());
+        }
+        display_->advanceMarquee(TimerIntervalMs);
+    });
+    renderTimer_->start();
 
     connect(themeSelector_, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int index) {
@@ -651,15 +910,28 @@ MainWindow::MainWindow(QWidget *parent)
     connect(countrySelector_, &QComboBox::currentTextChanged, this, [this](const QString &country) {
         if (sourceMode_ == SourceMode::Radio && countrySelector_->currentIndex() > 0)
         {
-            loadCities(country);
+            loadStates(country);
         }
     });
-    connect(citySelector_, &QComboBox::currentTextChanged, this, [this](const QString &city) {
-        if (sourceMode_ == SourceMode::Radio && citySelector_->currentIndex() > 0
+    connect(stateSelector_, &QComboBox::currentTextChanged, this, [this](const QString &state) {
+        if (sourceMode_ == SourceMode::Radio && stateSelector_->currentIndex() > 0
             && countrySelector_->currentIndex() > 0)
         {
-            loadStations(countrySelector_->currentText(), city);
+            const QString country = countrySelector_->currentText();
+            loadCities(country, state);
+            loadStations(country, state);
         }
+    });
+    connect(citySelector_, &QComboBox::activated, this, [this](int index) {
+        if (sourceMode_ != SourceMode::Radio || countrySelector_->currentIndex() <= 0
+            || stateSelector_->currentIndex() <= 0)
+        {
+            return;
+        }
+        const QString country = countrySelector_->currentText();
+        const QString state = stateSelector_->currentText();
+        const QString city = index > 0 ? citySelector_->itemText(index) : QString();
+        loadStations(country, state, city);
     });
     connect(playlist_, &QListWidget::currentRowChanged, this, [this](int index) {
         if (index < 0)
@@ -716,85 +988,75 @@ MainWindow::MainWindow(QWidget *parent)
             }
             return;
         }
-        if (mediaPlayer_->playbackState() == QMediaPlayer::PlayingState)
+        if (pcmAudioSink_ && pcmActive_)
         {
-            mediaPlayer_->pause();
-            playPause_->setText("▶");
-            status_->setText("PAUSED");
-        }
-        else
-        {
-            if (sourceMode_ == SourceMode::Radio && radioAudioSink_)
+            if (pcmPaused_)
             {
-                if (radioAudioSink_->state() == QAudio::SuspendedState)
-                {
-                    radioAudioSink_->resume();
-                    playPause_->setText("Ⅱ");
-                    status_->setText("ON AIR");
-                }
-                else if (radioAudioSink_->state() == QAudio::ActiveState)
-                {
-                    radioAudioSink_->suspend();
-                    playPause_->setText("▶");
-                    status_->setText("PAUSED");
-                }
-                else if (radioAudioSink_->state() == QAudio::StoppedState)
-                {
-                    status_->setText("CONNECTING TO STATION");
-                }
-                return;
-            }
-            if (sourceMode_ == SourceMode::Radio && equalizerPreset_ != "Flat"
-                && radioIndex_ >= 0)
-            {
-                playRadioStation(radioIndex_);
-                return;
-            }
-            if (sourceMode_ == SourceMode::Local && playlist_->currentRow() < 0
-                && playlist_->count() > 0)
-            {
-                playlist_->setCurrentRow(0);
-            }
-            else if (sourceMode_ == SourceMode::Local
-                     && mediaPlayer_->mediaStatus() == QMediaPlayer::EndOfMedia)
-            {
-                playLocalTrack(playlist_->currentRow());
-            }
-            else if (sourceMode_ == SourceMode::Radio && radioIndex_ < 0)
-            {
-                status_->setText("CHOOSE A CITY, THEN SKIP TO A STATION");
-            }
-            else if (sourceMode_ == SourceMode::Local && playlist_->count() == 0)
-            {
-                status_->setText("OPEN WAV, MP3, FLAC, CUE/BIN OR ISO");
+                pcmAudioSink_->resume();
+                pcmPaused_ = false;
+                playPause_->setText("Ⅱ");
+                const QString activeState = pcmIsLive_ ? "ON AIR" : "Playing";
+                status_->setText(activeState.toUpper());
+                display_->setState(activeState);
             }
             else
             {
-                mediaPlayer_->play();
-                playPause_->setText("Ⅱ");
-                status_->setText("PLAYING");
+                pcmAudioSink_->suspend();
+                pcmPaused_ = true;
+                playPause_->setText("▶");
+                status_->setText("PAUSED");
+                display_->setState("Paused");
             }
+            return;
+        }
+        if (sourceMode_ == SourceMode::Local && playlist_->count() > 0)
+        {
+            const int target = playlist_->currentRow() >= 0 ? playlist_->currentRow() : 0;
+            if (playlist_->currentRow() != target)
+            {
+                playlist_->setCurrentRow(target);
+            }
+            else
+            {
+                playLocalTrack(target);
+            }
+        }
+        else if (sourceMode_ == SourceMode::Radio)
+        {
+            if (radioIndex_ >= 0 && radioIndex_ < radioStations_.size())
+            {
+                playRadioStation(radioIndex_);
+            }
+            else
+            {
+                status_->setText("CHOOSE A COUNTRY AND STATE, THEN SKIP TO A STATION");
+            }
+        }
+        else
+        {
+            status_->setText("OPEN WAV, MP3, FLAC, CUE/BIN OR ISO");
         }
     });
     connect(stopButton, &QPushButton::clicked, this, [this] {
         playing_ = false;
         playPause_->setText("▶");
+        spectrum_.reset();
+        display_->setSpectrum(spectrum_.levels(), spectrum_.peaks());
         if (sourceMode_ == SourceMode::Disc)
         {
             player_.stop();
         }
         else
         {
-            stopRadioPipeline();
-            mediaPlayer_->stop();
+            stopPcmPipeline();
+            localSeekBaseMs_ = 0;
+            lastDisplayedSecond_ = -1;
             status_->setText("STOPPED");
             positionSlider_->setValue(0);
             elapsed_->setText("00:00");
-            playPause_->setText("▶");
-            trackTitle_->setText("Nothing playing");
-            trackDetail_->setText("Select a track or station");
-            trackFormat_->setText("DIGITAL AUDIO");
-            display_->setState("STOPPED");
+            display_->setPlaybackInfo(
+                sourceMode_ == SourceMode::Radio ? (radioIndex_ + 1) : (currentLocalIndex_ + 1),
+                0, pcmIsLive_ ? -1 : static_cast<int>(localDurationMs_ / 1000), "STOPPED");
         }
     });
     connect(next, &QPushButton::clicked, this, [this] {
@@ -851,10 +1113,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(equalizer_, &QPushButton::clicked, this, &MainWindow::chooseEqualizerPreset);
     connect(volumeDial_, &QDial::valueChanged, this, [this](int value) {
         const qreal normalized = value / 100.0;
-        audioOutput_->setVolume(normalized);
-        if (radioAudioSink_)
+        if (pcmAudioSink_)
         {
-            radioAudioSink_->setVolume(normalized);
+            pcmAudioSink_->setVolume(normalized);
         }
         player_.setVolume(value);
         volumeValue_->setText(QString("%1%").arg(value));
@@ -863,91 +1124,36 @@ MainWindow::MainWindow(QWidget *parent)
         QSettings().setValue("playback/volume", volumeDial_->value());
     });
     connect(positionSlider_, &QSlider::sliderMoved, this, [this](int value) {
-        if (sourceMode_ == SourceMode::Local && mediaPlayer_->duration() > 0)
+        if (sourceMode_ == SourceMode::Local && localDurationMs_ > 0)
         {
-            const qint64 position = mediaPlayer_->duration() * value / 1000;
-            elapsed_->setText(formatTime(static_cast<int>(position / 1000)));
+            const int sec = static_cast<int>(localDurationMs_ * value / 1000 / 1000);
+            elapsed_->setText(formatTime(sec));
         }
     });
     connect(positionSlider_, &QSlider::sliderReleased, this, [this] {
-        if (sourceMode_ == SourceMode::Local && mediaPlayer_->duration() > 0)
+        if (sourceMode_ == SourceMode::Local && localDurationMs_ > 0
+            && currentLocalIndex_ >= 0 && currentLocalIndex_ < audioFiles_.size())
         {
-            mediaPlayer_->setPosition(mediaPlayer_->duration()
-                                      * positionSlider_->value() / 1000);
+            const qint64 targetMs = localDurationMs_ * positionSlider_->value() / 1000;
+            startPcmPipeline(audioFiles_.at(currentLocalIndex_), targetMs, false);
         }
     });
-
-    connect(mediaPlayer_, &QMediaPlayer::positionChanged, this, [this](qint64 position) {
-        if (sourceMode_ == SourceMode::Local)
-        {
-            updateTrackProgress(position);
-        }
-    });
-    connect(mediaPlayer_, &QMediaPlayer::durationChanged, this, [this](qint64 duration) {
-        if (sourceMode_ == SourceMode::Local)
-        {
-            duration_->setText(formatTime(static_cast<int>(duration / 1000)));
-            positionSlider_->setEnabled(duration > 0);
-            if (pendingSeekMs_ >= 0 && duration > 0)
-            {
-                mediaPlayer_->setPosition(qMin(pendingSeekMs_, duration));
-                pendingSeekMs_ = -1;
-            }
-            updateTrackProgress(mediaPlayer_->position());
-        }
-    });
-    connect(mediaPlayer_, &QMediaPlayer::metaDataChanged, this, &MainWindow::updateMetadata);
-    connect(mediaPlayer_, &QMediaPlayer::playbackStateChanged, this,
-            [this](QMediaPlayer::PlaybackState state) {
-                if (sourceMode_ == SourceMode::Disc)
-                {
-                    return;
-                }
-                if (state == QMediaPlayer::PlayingState)
-                {
-                    playPause_->setText("Ⅱ");
-                    status_->setText(sourceMode_ == SourceMode::Radio ? "ON AIR" : "PLAYING");
-                    display_->setState(sourceMode_ == SourceMode::Radio ? "ON AIR" : "Playing");
-                }
-                else if (state == QMediaPlayer::PausedState)
-                {
-                    playPause_->setText("▶");
-                    status_->setText("PAUSED");
-                    display_->setState("Paused");
-                }
-            });
-    connect(mediaPlayer_, &QMediaPlayer::mediaStatusChanged, this,
-            [this](QMediaPlayer::MediaStatus state) {
-                if (state != QMediaPlayer::EndOfMedia)
-                {
-                    return;
-                }
-                if (sourceMode_ == SourceMode::Radio)
-                {
-                    skipRadio(1);
-                    return;
-                }
-                if (sourceMode_ != SourceMode::Local)
-                {
-                    return;
-                }
-                advanceLocalTrack();
-            });
-    connect(mediaPlayer_, &QMediaPlayer::errorOccurred, this,
-            [this](QMediaPlayer::Error, const QString &message) {
-                status_->setText(message.isEmpty() ? "AUDIO PLAYBACK FAILED" : message);
-                display_->setState("ERROR");
-                playPause_->setText("▶");
-                playPause_->setEnabled(true);
-                positionSlider_->setEnabled(false);
-            });
 
     connect(&player_, &PlayerThread::playbackInfoChanged, this,
             [this](int track, int elapsed, int total, const QString &state) {
                 if (sourceMode_ == SourceMode::Disc)
                 {
                     libraryCount_->setText(QString("TRACK %1").arg(track, 2, 10, QChar('0')));
+                    elapsed_->setText(formatTime(elapsed));
+                    duration_->setText(formatTime(total));
                     display_->setPlaybackInfo(track, elapsed, total, state);
+                }
+            });
+    connect(&player_, &PlayerThread::spectrumChanged, this,
+            [this](const QVector<float> &levels, const QVector<float> &peaks) {
+                if (sourceMode_ == SourceMode::Disc)
+                {
+                    display_->setSpectrum(levels, peaks);
                 }
             });
     connect(&player_, &PlayerThread::statusChanged, this, [this](const QString &status) {
@@ -992,10 +1198,8 @@ MainWindow::MainWindow(QWidget *parent)
                                   ? QString()
                                   : QString("QPushButton { background: %1; }")
                                         .arg(theme_.value("accent").toString()));
-    player_.setEqualizerPreset(
-        equalizerPresets.indexOf(equalizerPreset_));
+    player_.setEqualizerPreset(equalizerPresets.indexOf(equalizerPreset_));
     volumeDial_->setValue(qBound(0, savedVolume, 100));
-    audioOutput_->setVolume(volumeDial_->value() / 100.0);
     player_.setVolume(volumeDial_->value());
     shuffle_->setChecked(QSettings().value("playback/shuffle", false).toBool());
     setSourceMode(SourceMode::Local);
@@ -1003,19 +1207,24 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
-    ++equalizerGeneration_;
-    stopRadioPipeline();
-    if (equalizerProcess_ && equalizerProcess_->state() != QProcess::NotRunning)
+    ++pipelineGeneration_;
+    ++probeGeneration_;
+    stopPcmPipeline();
+    if (probeProcess_)
     {
-        equalizerProcess_->kill();
-        equalizerProcess_->waitForFinished();
-    }
-    if (!equalizerTemporaryPath_.isEmpty())
-    {
-        QFile::remove(equalizerTemporaryPath_);
+        probeProcess_->kill();
+        probeProcess_->waitForFinished();
     }
     player_.requestInterruption();
     player_.wait();
+}
+
+QString MainWindow::formatTime(int seconds)
+{
+    const int safe = qMax(0, seconds);
+    return QString("%1:%2")
+        .arg(safe / 60, 2, 10, QChar('0'))
+        .arg(safe % 60, 2, 10, QChar('0'));
 }
 
 void MainWindow::applyTheme(const QString &id)
@@ -1061,23 +1270,13 @@ void MainWindow::applyTheme(const QString &id)
         }
         QLabel#brand { color: %TEXT%; font-size: 23px; font-weight: 900; letter-spacing: 5px; }
         QLabel#productMark { color: %TEXT%; font-size: 9px; font-weight: bold; letter-spacing: 1.5px; }
-        QLabel#metadata { color: %TEXT%; font-size: 11px; font-weight: 600; padding: 4px 7px; }
-        QWidget#trackCard {
-            color: %TEXT%;
-            border: 1px solid %ACCENT%;
-            border-radius: 12px;
-            background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                                        stop:0 %BUTTONTOP%, stop:1 %BUTTONBOTTOM%);
-        }
-        QLabel#trackTitle { color: %TEXT%; font-size: 15px; font-weight: bold; }
-        QLabel#trackDetail { color: %TEXT%; font-size: 11px; }
-        QLabel#trackFormat, QLabel#volumeValue { color: %TEXT%; font-size: 9px; }
+        QLabel#timelineLabel, QLabel#volumeValue { color: %TEXT%; font-size: 9px; font-weight: bold; }
         QLabel#status { color: %TEXT%; font-size: 9px; font-weight: bold; letter-spacing: 1.2px; padding: 4px 2px; }
         QPushButton, QComboBox {
             color: %TEXT%;
             border: 1px solid %BORDER%;
             border-radius: 9px;
-            padding: 7px 10px;
+            padding: 5px 10px;
             background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
                                         stop:0 %BUTTONTOP%, stop:1 %BUTTONBOTTOM%);
             font-weight: bold;
@@ -1092,11 +1291,11 @@ void MainWindow::applyTheme(const QString &id)
             border-color: %ACCENT%;
         }
         QPushButton#playButton {
-            min-width: 96px; min-height: 54px; color: %ACCENT%; font-size: 21px;
+            min-width: 96px; min-height: 44px; color: %ACCENT%; font-size: 21px;
             border-radius: 7px;
         }
-        QPushButton#transportButton { min-width: 58px; min-height: 48px; font-size: 17px; }
-        QPushButton#featureButton { min-height: 36px; font-size: 9px; letter-spacing: 1px; }
+        QPushButton#transportButton { min-width: 58px; min-height: 36px; font-size: 17px; }
+        QPushButton#featureButton { min-height: 20px; padding: 5px 10px; font-size: 9px; letter-spacing: 1px; }
         QSlider::groove:horizontal { height: 4px; background: %BORDER%; border-radius: 2px; }
         QSlider::sub-page:horizontal { background: %ACCENT%; border-radius: 2px; }
         QSlider::handle:horizontal {
@@ -1125,11 +1324,6 @@ void MainWindow::applyTheme(const QString &id)
     panel_->setStyleSheet(style);
     panel_->setTheme(theme_);
     display_->setTheme(theme_);
-    if (auto *discArt = panel_->findChild<QWidget *>("discArt"))
-    {
-        discArt->setProperty("accent", QColor(accent));
-        discArt->update();
-    }
     static_cast<ReceiverVolumeDial *>(volumeDial_)->setAccent(QColor(accent));
     equalizer_->setStyleSheet(equalizerPreset_ == "Flat"
                                   ? QString()
@@ -1139,33 +1333,21 @@ void MainWindow::applyTheme(const QString &id)
 
 void MainWindow::setSourceMode(SourceMode mode)
 {
-    // Tear down the old source before changing mode so delayed signals cannot
-    // leave its playback controls or audio device active underneath the new one.
-    stopRadioPipeline();
-    mediaPlayer_->stop();
-    ++equalizerGeneration_;
-    pendingSeekMs_ = -1;
-    if (equalizerProcess_)
+    stopPcmPipeline();
+    ++probeGeneration_;
+    if (probeProcess_)
     {
-        if (equalizerProcess_->state() != QProcess::NotRunning)
-        {
-            equalizerProcess_->kill();
-            equalizerProcess_->waitForFinished();
-        }
-        equalizerProcess_->deleteLater();
-        equalizerProcess_ = nullptr;
-    }
-    playPause_->setEnabled(true);
-    if (!equalizerTemporaryPath_.isEmpty())
-    {
-        QFile::remove(equalizerTemporaryPath_);
-        equalizerTemporaryPath_.clear();
+        probeProcess_->kill();
+        probeProcess_->waitForFinished();
+        probeProcess_->deleteLater();
+        probeProcess_ = nullptr;
     }
     if (sourceMode_ == SourceMode::Disc && mode != SourceMode::Disc)
     {
         player_.stop();
     }
     ++radioRequestGeneration_;
+    ++cityLookupGeneration_;
     radioRetryAction_ = {};
     radioRetry_->hide();
     playing_ = false;
@@ -1173,72 +1355,84 @@ void MainWindow::setSourceMode(SourceMode mode)
     sourceMode_ = mode;
     playlist_->clear();
     radioIndex_ = -1;
+    currentLocalIndex_ = -1;
+    localDurationMs_ = 0;
+    localSeekBaseMs_ = 0;
+    lastDisplayedSecond_ = -1;
     positionSlider_->setValue(0);
     positionSlider_->setEnabled(false);
     elapsed_->setText("00:00");
-    duration_->setText("00:00");
+    spectrum_.reset();
+    display_->setSpectrum(spectrum_.levels(), spectrum_.peaks());
+
     if (mode == SourceMode::Disc)
     {
         modeButton_->setText("OPEN LOCAL AUDIO");
-        countrySelector_->hide();
-        citySelector_->hide();
+        radioSelectors_->hide();
         loadAudio_->show();
         repeat_->show();
         shuffle_->hide();
+        duration_->setText("00:00");
         libraryHeading_->setText("CD TRACKS");
         libraryCount_->setText("PHYSICAL DISC");
-        trackTitle_->setText("Audio CD");
-        trackDetail_->setText("Physical disc drive");
-        trackFormat_->setText("CD DIGITAL AUDIO");
-        metadata_->setText("CD DRIVE  ·  READY");
+        display_->setLiveMode(false);
+        display_->setSourceLabel("VFD  ·  CD-01 DRIVE");
+        display_->setTrackInfo("Audio CD", "Physical optical disc drive",
+                               "CD DIGITAL AUDIO  ·  44.1 KHZ  ·  16-BIT  ·  " + formatEqTag());
+        display_->setPlaybackInfo(0, 0, 0, "READY");
         status_->setText("CD DRIVE  ·  INITIALIZING");
         player_.play();
         if (!player_.isRunning())
         {
             player_.start();
         }
-        display_->setState("READY");
         return;
     }
     if (mode == SourceMode::Local)
     {
         modeButton_->setText("OPEN INTERNET RADIO");
-        countrySelector_->hide();
-        citySelector_->hide();
+        radioSelectors_->hide();
         loadAudio_->show();
         repeat_->show();
         shuffle_->show();
+        duration_->setText("00:00");
         libraryHeading_->setText("YOUR LIBRARY");
         refreshLocalPlaylist();
+        display_->setLiveMode(false);
+        display_->setSourceLabel("VFD  ·  LOCAL AUDIO");
+        display_->setTrackInfo("Nothing playing",
+                               audioFiles_.isEmpty() ? "Open WAV, MP3, FLAC, CUE/BIN or ISO to start"
+                                                     : "Select a track from your library",
+                               "DIGITAL AUDIO  ·  " + formatEqTag());
+        display_->setPlaybackInfo(0, 0, 0, "LOCAL LIBRARY");
         status_->setText(audioFiles_.isEmpty() ? "OPEN WAV, MP3, FLAC, CUE OR ISO"
                                                : "LOCAL LIBRARY  ·  SELECT A TRACK");
-        metadata_->setText("Ready when you are");
-        trackTitle_->setText("Nothing playing");
-        trackDetail_->setText("Select a track or station");
-        trackFormat_->setText("DIGITAL AUDIO");
-        display_->setPlaybackInfo(0, 0, 0, "LOCAL FILES");
-        display_->setState("LOCAL LIBRARY");
         return;
     }
 
     modeButton_->setText("BACK TO LOCAL AUDIO");
-    countrySelector_->show();
-    citySelector_->show();
+    radioSelectors_->show();
     loadAudio_->hide();
     repeat_->hide();
     shuffle_->show();
-    libraryHeading_->setText("CITY STATIONS");
+    duration_->setText("LIVE");
+    libraryHeading_->setText("RADIO STATIONS");
+    libraryCount_->setText("0 STATIONS");
     countrySelector_->clear();
     countrySelector_->addItem("Loading countries...");
+    stateSelector_->clear();
+    stateSelector_->addItem("Select state");
+    stateSelector_->setEnabled(false);
     citySelector_->clear();
-    citySelector_->addItem("Select city");
+    citySelector_->addItem("All cities");
     citySelector_->setEnabled(false);
+    display_->setLiveMode(true);
+    display_->setSourceLabel("VFD  ·  INTERNET RADIO");
+    display_->setTrackInfo("Internet radio",
+                           "Choose a country, state, and optional city to browse stations",
+                           "LIVE INTERNET STREAM  ·  " + formatEqTag());
+    display_->setPlaybackInfo(0, 0, -1, "INTERNET RADIO");
     status_->setText("RADIO BROWSER  ·  LOADING DIRECTORY");
-    metadata_->setText("Choose a country and city to browse stations.");
-    trackTitle_->setText("Internet radio");
-    trackDetail_->setText("Choose a country and city");
-    trackFormat_->setText("LIVE INTERNET STREAM");
-    display_->setState("INTERNET RADIO");
     loadCountries();
 }
 
@@ -1271,8 +1465,6 @@ void MainWindow::openAudioFiles()
             QString extension = inputInfo.suffix().toLower();
             if (extension == "bin")
             {
-                // BIN files contain raw sectors but no track boundaries; the
-                // same-basename CUE sheet supplies the track layout.
                 const QDir directory = inputInfo.dir();
                 const QFileInfoList cueSheets = directory.entryInfoList(
                     QDir::Files | QDir::Readable, QDir::Name);
@@ -1353,19 +1545,26 @@ void MainWindow::playLocalTrack(int index)
         return;
     }
     const QString path = audioFiles_.at(index);
+    currentLocalIndex_ = index;
+    localDurationMs_ = 0;
+    localSeekBaseMs_ = 0;
+    lastDisplayedSecond_ = -1;
     shuffleQueue_.removeAll(index);
     playPause_->setText("Ⅱ");
-    display_->setPlaybackInfo(index + 1, 0, 0, "Playing");
-    trackTitle_->setText(QFileInfo(path).completeBaseName());
-    trackDetail_->setText("Local audio");
-    trackFormat_->setText(QString("%1 AUDIO").arg(QFileInfo(path).suffix().toUpper()));
     elapsed_->setText("00:00");
     duration_->setText("00:00");
     positionSlider_->setValue(0);
     positionSlider_->setEnabled(false);
     libraryHeading_->setText("YOUR LIBRARY");
-    updateMetadata();
-    prepareLocalPlayback(index, 0);
+    const QFileInfo info(path);
+    display_->setLiveMode(false);
+    display_->setSourceLabel("VFD  ·  LOCAL AUDIO");
+    display_->setTrackInfo(info.completeBaseName(), "Local audio",
+                           QString("%1 AUDIO  ·  %2").arg(info.suffix().toUpper(), formatEqTag()));
+    display_->setPlaybackInfo(index + 1, 0, 0, "Playing");
+    status_->setText(QString("PLAYING  ·  %1").arg(info.completeBaseName()));
+    probeLocalMetadata(path, ++probeGeneration_);
+    startPcmPipeline(path, 0, false);
 }
 
 void MainWindow::playRadioStation(int index)
@@ -1382,18 +1581,12 @@ void MainWindow::playRadioStation(int index)
         status_->setText("STATION HAS NO STREAM URL");
         return;
     }
-    stopRadioPipeline();
-    mediaPlayer_->stop();
-    if (equalizerPreset_ != "Flat")
-    {
-        status_->setText("EQUALIZER BYPASSED FOR INTERNET RADIO");
-    }
     radioIndex_ = index;
-    mediaPlayer_->setSource(QUrl(stream));
+    lastDisplayedSecond_ = -1;
     playPause_->setText("Ⅱ");
     const QString name = station.value("name").toString("Internet radio");
     QStringList details;
-    for (const QString &field : {station.value("city").toString(),
+    for (const QString &field : {station.value("state").toString(),
                                  station.value("country").toString(),
                                  station.value("tags").toString()})
     {
@@ -1403,50 +1596,53 @@ void MainWindow::playRadioStation(int index)
             details.push_back(value);
         }
     }
-    metadata_->setText(details.isEmpty() ? name : details.join("  ·  "));
-    trackTitle_->setText(name);
-    trackDetail_->setText(details.isEmpty() ? "Internet radio" : details.join("  ·  "));
-    trackFormat_->setText("LIVE INTERNET STREAM");
-    duration_->setText("LIVE");
+    QStringList fmtParts{"LIVE INTERNET STREAM"};
+    const QString codec = station.value("codec").toString().trimmed();
+    const int bitrate = station.value("bitrate").toInt();
+    if (!codec.isEmpty())
+    {
+        fmtParts.push_back(codec.toUpper());
+    }
+    if (bitrate > 0)
+    {
+        fmtParts.push_back(QString("%1 KBPS").arg(bitrate));
+    }
+    fmtParts.push_back(formatEqTag());
+
     elapsed_->setText("00:00");
+    duration_->setText("LIVE");
     positionSlider_->setValue(0);
     positionSlider_->setEnabled(false);
-    if (equalizerPreset_ == "Flat")
-    {
-        mediaPlayer_->play();
-        status_->setText(QString("CONNECTING  ·  %1").arg(name));
-    }
-    else
-    {
-        startRadioPipeline(stream);
-        status_->setText(QString("CONNECTING  ·  %1").arg(name));
-    }
-    display_->setState("CONNECTING");
+    display_->setLiveMode(true);
+    display_->setSourceLabel("VFD  ·  INTERNET RADIO");
+    display_->setTrackInfo(name,
+                           details.isEmpty() ? "Internet radio" : details.join("  ·  "),
+                           fmtParts.join("  ·  "));
+    display_->setPlaybackInfo(index + 1, 0, -1, "CONNECTING");
+    status_->setText(QString("CONNECTING  ·  %1").arg(name));
+    startPcmPipeline(stream, 0, true);
 }
 
 void MainWindow::skipRadio(int direction)
 {
     if (radioStations_.isEmpty())
     {
-        status_->setText("CHOOSE A COUNTRY AND CITY FIRST");
+        status_->setText("CHOOSE A COUNTRY AND STATE FIRST");
         return;
     }
     const int count = radioStations_.size();
     int nextIndex = radioIndex_ < 0 ? (direction < 0 ? count - 1 : 0)
                                     : (radioIndex_ + direction + count) % count;
-    if (shuffleEnabled_ && direction > 0 && count > 1)
+    if (shuffleEnabled_ && direction > 0 && count > 1 && radioIndex_ >= 0)
     {
-        if (radioIndex_ >= 0)
+        int candidate = QRandomGenerator::global()->bounded(count - 1);
+        if (candidate >= radioIndex_)
         {
-            int candidate = QRandomGenerator::global()->bounded(count - 1);
-            if (candidate >= radioIndex_)
-            {
-                ++candidate;
-            }
-            nextIndex = candidate;
+            ++candidate;
         }
+        nextIndex = candidate;
     }
-    if (playlist_->currentRow() == nextIndex)
+    if (nextIndex == playlist_->currentRow())
     {
         playRadioStation(nextIndex);
     }
@@ -1468,6 +1664,7 @@ void MainWindow::loadCountries()
     query.addQueryItem("reverse", "true");
     url.setQuery(query);
     sendRadioRequest(url, [this](const QJsonArray &countries) {
+        countryIsoCodes_.clear();
         countrySelector_->clear();
         countrySelector_->addItem("Select country");
         for (const QJsonValue &entry : countries)
@@ -1477,6 +1674,11 @@ void MainWindow::loadCountries()
             if (!name.isEmpty() && country.value("stationcount").toInt() > 0)
             {
                 countrySelector_->addItem(name);
+                const QString iso = country.value("iso_3166_1").toString().trimmed().toUpper();
+                if (!iso.isEmpty())
+                {
+                    countryIsoCodes_.insert(name, iso);
+                }
             }
         }
         if (countrySelector_->count() == 1)
@@ -1492,45 +1694,51 @@ void MainWindow::loadCountries()
     });
 }
 
-void MainWindow::loadCities(const QString &country)
+void MainWindow::loadStates(const QString &country)
 {
-    radioRetryAction_ = [this, country] { loadCities(country); };
-    radioRetry_->setText("RETRY CITY SEARCH");
+    ++cityLookupGeneration_;
+    radioRetryAction_ = [this, country] { loadStates(country); };
+    radioRetry_->setText("RETRY STATE SEARCH");
     radioRetry_->hide();
+    stateSelector_->clear();
+    stateSelector_->addItem("Loading states...");
+    stateSelector_->setEnabled(false);
     citySelector_->clear();
-    citySelector_->addItem("Loading cities...");
+    citySelector_->addItem("All cities");
     citySelector_->setEnabled(false);
-    QUrl url("https://de1.api.radio-browser.info/json/stations/search");
+    QUrl url("https://de1.api.radio-browser.info/json/states/"
+                 + QString::fromLatin1(QUrl::toPercentEncoding(country)) + "/",
+             QUrl::StrictMode);
     QUrlQuery query;
-    query.addQueryItem("country", country);
     query.addQueryItem("hidebroken", "true");
-    query.addQueryItem("order", "clickcount");
+    query.addQueryItem("order", "stationcount");
     query.addQueryItem("reverse", "true");
-    query.addQueryItem("limit", "2500");
     url.setQuery(query);
-    sendRadioRequest(url, [this, country](const QJsonArray &stations) {
+    sendRadioRequest(url, [this, country](const QJsonArray &regions) {
         if (sourceMode_ != SourceMode::Radio || countrySelector_->currentText() != country)
         {
             return;
         }
-        QStringList cities;
-        for (const QJsonValue &entry : stations)
+        QStringList states;
+        for (const QJsonValue &entry : regions)
         {
-            const QString city = entry.toObject().value("city").toString().trimmed();
-            if (!city.isEmpty() && !cities.contains(city, Qt::CaseInsensitive))
+            const QJsonObject region = entry.toObject();
+            const QString state = region.value("name").toString().trimmed();
+            if (!state.isEmpty() && region.value("stationcount").toInt() > 0
+                && !states.contains(state, Qt::CaseInsensitive))
             {
-                cities.push_back(city);
+                states.push_back(state);
             }
         }
-        cities.sort(Qt::CaseInsensitive);
-        citySelector_->clear();
-        citySelector_->addItem("Select city");
-        citySelector_->addItems(cities);
-        citySelector_->setEnabled(!cities.isEmpty());
-        if (cities.isEmpty())
+        states.sort(Qt::CaseInsensitive);
+        stateSelector_->clear();
+        stateSelector_->addItem("Select state");
+        stateSelector_->addItems(states);
+        stateSelector_->setEnabled(!states.isEmpty());
+        if (states.isEmpty())
         {
-            radioRetryAction_ = [this, country] { loadCities(country); };
-            radioRetry_->setText("RETRY CITY SEARCH");
+            radioRetryAction_ = [this, country] { loadStates(country); };
+            radioRetry_->setText("RETRY STATE SEARCH");
             radioRetry_->show();
         }
         else
@@ -1538,80 +1746,227 @@ void MainWindow::loadCities(const QString &country)
             radioRetryAction_ = {};
             radioRetry_->hide();
         }
-        status_->setText(cities.isEmpty() ? "NO CITIES WITH STATIONS FOUND"
-                                          : "SELECT A CITY TO SEARCH STATIONS");
+        status_->setText(states.isEmpty() ? "NO STATES WITH STATIONS FOUND"
+                                          : "SELECT A STATE TO BROWSE STATIONS");
     });
 }
 
-void MainWindow::loadStations(const QString &country, const QString &city)
+void MainWindow::loadCities(const QString &country, const QString &state)
 {
-    radioRetryAction_ = [this, country, city] { loadStations(country, city); };
+    const int requestId = ++cityLookupGeneration_;
+    citySelector_->clear();
+    citySelector_->addItem("All cities");
+    citySelector_->setEnabled(true);
+
+    auto fetchCities = [this, requestId, country, state](const QString &lookupCountry) {
+        if (requestId != cityLookupGeneration_ || sourceMode_ != SourceMode::Radio
+            || countrySelector_->currentText() != country
+            || stateSelector_->currentText() != state)
+        {
+            return;
+        }
+        QUrl url("https://countriesnow.space/api/v0.1/countries/state/cities/q");
+        QUrlQuery query;
+        query.addQueryItem("country", lookupCountry);
+        query.addQueryItem("state", state);
+        url.setQuery(query);
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::UserAgentHeader, "NovaCDPlayer/1.0");
+        QNetworkReply *reply = network_->get(request);
+        auto *timeout = new QTimer(reply);
+        timeout->setSingleShot(true);
+        connect(timeout, &QTimer::timeout, reply, &QNetworkReply::abort);
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, timeout, requestId, country, state] {
+            timeout->stop();
+            const QByteArray payload = reply->readAll();
+            const QNetworkReply::NetworkError error = reply->error();
+            reply->deleteLater();
+            if (requestId != cityLookupGeneration_ || sourceMode_ != SourceMode::Radio
+                || countrySelector_->currentText() != country
+                || stateSelector_->currentText() != state
+                || error != QNetworkReply::NoError)
+            {
+                return;
+            }
+            const QJsonObject root = QJsonDocument::fromJson(payload).object();
+            if (root.value("error").toBool(true))
+            {
+                return;
+            }
+            QStringList cities;
+            for (const QJsonValue &value : root.value("data").toArray())
+            {
+                const QString city = value.toString().trimmed();
+                if (!city.isEmpty() && !cities.contains(city, Qt::CaseInsensitive))
+                {
+                    cities.push_back(city);
+                }
+            }
+            cities.sort(Qt::CaseInsensitive);
+            if (!cities.isEmpty())
+            {
+                citySelector_->clear();
+                citySelector_->addItem("All cities");
+                citySelector_->addItems(cities);
+                citySelector_->setEnabled(true);
+            }
+        });
+        timeout->start(6000);
+    };
+
+    const QString iso = countryIsoCodes_.value(country);
+    if (!iso.isEmpty() && countriesNowNames_.contains(iso))
+    {
+        fetchCities(countriesNowNames_.value(iso));
+        return;
+    }
+    if (!iso.isEmpty() && countriesNowNames_.isEmpty())
+    {
+        QNetworkRequest isoRequest(QUrl("https://countriesnow.space/api/v0.1/countries/iso"));
+        isoRequest.setHeader(QNetworkRequest::UserAgentHeader, "NovaCDPlayer/1.0");
+        QNetworkReply *isoReply = network_->get(isoRequest);
+        auto *timeout = new QTimer(isoReply);
+        timeout->setSingleShot(true);
+        connect(timeout, &QTimer::timeout, isoReply, &QNetworkReply::abort);
+        connect(isoReply, &QNetworkReply::finished, this,
+                [this, isoReply, timeout, fetchCities, country, iso] {
+            timeout->stop();
+            const QByteArray payload = isoReply->readAll();
+            const bool ok = isoReply->error() == QNetworkReply::NoError;
+            isoReply->deleteLater();
+            if (ok)
+            {
+                const QJsonObject root = QJsonDocument::fromJson(payload).object();
+                for (const QJsonValue &entry : root.value("data").toArray())
+                {
+                    const QJsonObject obj = entry.toObject();
+                    const QString code = obj.value("Iso2").toString().trimmed().toUpper();
+                    const QString name = obj.value("name").toString().trimmed();
+                    if (!code.isEmpty() && !name.isEmpty())
+                    {
+                        countriesNowNames_.insert(code, name);
+                    }
+                }
+            }
+            fetchCities(countriesNowNames_.value(iso, country));
+        });
+        timeout->start(5000);
+        return;
+    }
+    fetchCities(country);
+}
+
+void MainWindow::applyRadioStations(const QJsonArray &stations, const QString &label)
+{
+    radioStations_ = QJsonArray();
+    for (const QJsonValue &entry : stations)
+    {
+        const QJsonObject station = entry.toObject();
+        const QString stream = station.value("url_resolved").toString(
+            station.value("url").toString());
+        if (stream.startsWith("http://") || stream.startsWith("https://"))
+        {
+            radioStations_.append(station);
+        }
+    }
+    playlist_->clear();
+    for (const QJsonValue &entry : radioStations_)
+    {
+        const QJsonObject station = entry.toObject();
+        const QString name = station.value("name").toString("Unnamed station");
+        playlist_->addItem(QString("%1   %2").arg(playlist_->count() + 1, 2, 10,
+                                                  QChar('0')).arg(name));
+    }
+    libraryCount_->setText(QString("%1 STATIONS").arg(radioStations_.size()));
+    if (radioStations_.isEmpty())
+    {
+        radioRetry_->setText("RETRY STATION SEARCH");
+        radioRetry_->show();
+    }
+    else
+    {
+        radioRetryAction_ = {};
+        radioRetry_->hide();
+        if (!pcmActive_)
+        {
+            display_->setTrackInfo("Internet radio", label,
+                                   QString("%1 STATIONS AVAILABLE  ·  %2")
+                                       .arg(radioStations_.size())
+                                       .arg(formatEqTag()));
+        }
+    }
+    status_->setText(radioStations_.isEmpty() ? "NO PLAYABLE STATIONS FOUND"
+                                              : QString("%1 STATIONS  ·  USE SKIP TO TUNE")
+                                                    .arg(radioStations_.size()));
+}
+
+void MainWindow::loadStations(const QString &country, const QString &state, const QString &city)
+{
+    radioRetryAction_ = [this, country, state, city] { loadStations(country, state, city); };
     radioRetry_->setText("RETRY STATION SEARCH");
     radioRetry_->hide();
     QUrl url("https://de1.api.radio-browser.info/json/stations/search");
     QUrlQuery query;
     query.addQueryItem("country", country);
-    query.addQueryItem("city", city);
+    query.addQueryItem("countryExact", "true");
+    query.addQueryItem("state", state);
+    query.addQueryItem("stateExact", "true");
+    if (!city.isEmpty())
+    {
+        query.addQueryItem("name", city);
+    }
     query.addQueryItem("hidebroken", "true");
     query.addQueryItem("order", "votes");
     query.addQueryItem("reverse", "true");
     query.addQueryItem("limit", "100");
     url.setQuery(query);
+    const QString locationLabel = city.isEmpty()
+                                      ? QString("%1, %2").arg(state, country)
+                                      : QString("%1, %2, %3").arg(city, state, country);
     status_->setText("SEARCHING STATIONS...");
-    sendRadioRequest(url, [this, country, city](const QJsonArray &stations) {
+    sendRadioRequest(url, [this, country, state, city, locationLabel](const QJsonArray &stations) {
         if (sourceMode_ != SourceMode::Radio
             || countrySelector_->currentText() != country
-            || citySelector_->currentText() != city)
+            || stateSelector_->currentText() != state
+            || (!city.isEmpty() && citySelector_->currentText() != city))
         {
             return;
         }
-        radioStations_ = QJsonArray();
-        for (const QJsonValue &entry : stations)
+        if (stations.isEmpty() && !city.isEmpty())
         {
-            const QJsonObject station = entry.toObject();
-            const QString stream = station.value("url_resolved").toString(
-                station.value("url").toString());
-            if (stream.startsWith("http://") || stream.startsWith("https://"))
-            {
-                radioStations_.append(station);
-            }
+            QUrl fallback("https://de1.api.radio-browser.info/json/stations/search");
+            QUrlQuery fbQuery;
+            fbQuery.addQueryItem("country", country);
+            fbQuery.addQueryItem("countryExact", "true");
+            fbQuery.addQueryItem("name", city);
+            fbQuery.addQueryItem("hidebroken", "true");
+            fbQuery.addQueryItem("order", "votes");
+            fbQuery.addQueryItem("reverse", "true");
+            fbQuery.addQueryItem("limit", "100");
+            fallback.setQuery(fbQuery);
+            sendRadioRequest(fallback, [this, country, state, city, locationLabel](const QJsonArray &fbStations) {
+                if (sourceMode_ != SourceMode::Radio
+                    || countrySelector_->currentText() != country
+                    || stateSelector_->currentText() != state
+                    || citySelector_->currentText() != city)
+                {
+                    return;
+                }
+                applyRadioStations(fbStations, locationLabel);
+            });
+            return;
         }
-        playlist_->clear();
-        for (const QJsonValue &entry : radioStations_)
-        {
-            const QJsonObject station = entry.toObject();
-            const QString name = station.value("name").toString("Unnamed station");
-            playlist_->addItem(QString("%1   %2").arg(playlist_->count() + 1, 2, 10,
-                                                      QChar('0')).arg(name));
-        }
-        libraryCount_->setText(QString("%1 STATIONS").arg(radioStations_.size()));
-        if (radioStations_.isEmpty())
-        {
-            radioRetryAction_ = [this, country, city] { loadStations(country, city); };
-            radioRetry_->setText("RETRY STATION SEARCH");
-            radioRetry_->show();
-        }
-        else
-        {
-            radioRetryAction_ = {};
-            radioRetry_->hide();
-        }
-        status_->setText(radioStations_.isEmpty() ? "NO PLAYABLE STATIONS FOUND"
-                                                  : QString("%1 STATIONS  ·  USE SKIP TO TUNE")
-                                                        .arg(radioStations_.size()));
+        applyRadioStations(stations, locationLabel);
     });
 }
 
 void MainWindow::sendRadioRequest(
     const QUrl &url, const std::function<void(const QJsonArray &)> &callback)
 {
-    // Each request chain gets an identity. Mode changes and newer searches
-    // invalidate old callbacks before they can overwrite the current results.
     const int requestId = ++radioRequestGeneration_;
     const QStringList hosts{"de1", "nl1", "at1"};
     auto attempt = std::make_shared<std::function<void(int)>>();
-    // The continuation is weakly captured so asynchronous reply handlers can
-    // retry mirrors without creating a shared_ptr cycle.
     const std::weak_ptr<std::function<void(int)>> weakAttempt = attempt;
     *attempt = [this, url, callback, requestId, hosts, weakAttempt](int hostIndex) {
         if (requestId != radioRequestGeneration_ || sourceMode_ != SourceMode::Radio)
@@ -1672,67 +2027,89 @@ void MainWindow::sendRadioRequest(
     (*attempt)(0);
 }
 
-void MainWindow::updateMetadata()
+void MainWindow::probeLocalMetadata(const QString &path, int generation)
 {
-    if (sourceMode_ != SourceMode::Local || playlist_->currentRow() < 0)
+    if (probeProcess_)
+    {
+        probeProcess_->kill();
+        probeProcess_->waitForFinished();
+        probeProcess_->deleteLater();
+        probeProcess_ = nullptr;
+    }
+    const QString ffprobe = QStandardPaths::findExecutable("ffprobe");
+    if (ffprobe.isEmpty())
     {
         return;
     }
-    const QMediaMetaData tags = mediaPlayer_->metaData();
-    const QString path = audioFiles_.value(playlist_->currentRow());
-    const QString fallback = QFileInfo(path).completeBaseName();
-    const QString title = tags.value(QMediaMetaData::Title).toString().trimmed();
-    const QString artist =
-        tags.value(QMediaMetaData::ContributingArtist).toStringList().join(", ").trimmed();
-    const QString album = tags.value(QMediaMetaData::AlbumTitle).toString().trimmed();
-    const QString bitrate = tags.value(QMediaMetaData::AudioBitRate).toString().trimmed();
-    trackTitle_->setText(title.isEmpty() ? fallback : title);
-    QStringList details;
-    if (!artist.isEmpty())
-    {
-        details.push_back(artist);
-    }
-    if (!album.isEmpty())
-    {
-        details.push_back(album);
-    }
-    trackDetail_->setText(details.isEmpty() ? "Local audio" : details.join("  ·  "));
-    QString format = QFileInfo(path).suffix().toUpper() + " AUDIO";
-    if (!bitrate.isEmpty())
-    {
-        format += QString("  ·  %1 kbps").arg(bitrate.toInt() / 1000);
-    }
-    trackFormat_->setText(format);
-    QStringList lines{title.isEmpty() ? fallback : title};
-    if (!artist.isEmpty())
-    {
-        lines.push_back(artist);
-    }
-    if (!album.isEmpty())
-    {
-        lines.push_back(album);
-    }
-    metadata_->setText(lines.join("  ·  "));
-}
+    auto *process = new QProcess(this);
+    probeProcess_ = process;
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, process, path, generation](int exitCode, QProcess::ExitStatus) {
+        const QByteArray output = process->readAllStandardOutput();
+        process->deleteLater();
+        if (probeProcess_ == process)
+        {
+            probeProcess_ = nullptr;
+        }
+        if (generation != probeGeneration_ || exitCode != 0 || sourceMode_ != SourceMode::Local)
+        {
+            return;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(output).object();
+        const QJsonObject formatObj = root.value("format").toObject();
+        const QJsonObject tags = formatObj.value("tags").toObject();
+        auto tagValue = [&tags](const char *lower, const char *upper) {
+            const QString a = tags.value(QLatin1String(lower)).toString().trimmed();
+            return a.isEmpty() ? tags.value(QLatin1String(upper)).toString().trimmed() : a;
+        };
 
-void MainWindow::updateTrackProgress(qint64 position)
-{
-    const qint64 total = mediaPlayer_->duration();
-    if (total <= 0)
-    {
-        return;
-    }
-    const int track = playlist_->currentRow() + 1;
-    const int elapsedSeconds = static_cast<int>(position / 1000);
-    const int totalSeconds = static_cast<int>(total / 1000);
-    display_->setPlaybackInfo(track, elapsedSeconds, totalSeconds,
-                              mediaPlayer_->playbackState() == QMediaPlayer::PlayingState
-                                  ? "Playing" : "Paused");
-    if (!positionSlider_->isSliderDown())
-    {
-        positionSlider_->setValue(static_cast<int>(position * 1000 / total));
-        elapsed_->setText(formatTime(elapsedSeconds));
-    }
+        const QString fallback = QFileInfo(path).completeBaseName();
+        const QString title = tagValue("title", "TITLE");
+        const QString artist = tagValue("artist", "ARTIST");
+        const QString album = tagValue("album", "ALBUM");
+        QStringList details;
+        if (!artist.isEmpty()) details.push_back(artist);
+        if (!album.isEmpty()) details.push_back(album);
+
+        const double durSec = formatObj.value("duration").toString().toDouble();
+        if (durSec > 0.0)
+        {
+            localDurationMs_ = static_cast<qint64>(durSec * 1000.0);
+            duration_->setText(formatTime(static_cast<int>(durSec)));
+            positionSlider_->setEnabled(true);
+            display_->setPlaybackInfo(currentLocalIndex_ + 1,
+                                      static_cast<int>(localSeekBaseMs_ / 1000),
+                                      static_cast<int>(durSec),
+                                      pcmPaused_ ? "Paused" : "Playing");
+        }
+
+        QStringList fmtParts{QFileInfo(path).suffix().toUpper() + " AUDIO"};
+        const qint64 bitRate = formatObj.value("bit_rate").toString().toLongLong();
+        if (bitRate > 0)
+        {
+            fmtParts.push_back(QString("%1 KBPS").arg(bitRate / 1000));
+        }
+        for (const QJsonValue &entry : root.value("streams").toArray())
+        {
+            const QJsonObject stream = entry.toObject();
+            if (stream.value("codec_type").toString() == "audio")
+            {
+                const int sr = stream.value("sample_rate").toString().toInt();
+                if (sr > 0)
+                {
+                    fmtParts.push_back(QString("%1 KHZ").arg(sr / 1000.0, 0, 'f', 1));
+                }
+                break;
+            }
+        }
+        fmtParts.push_back(formatEqTag());
+
+        display_->setTrackInfo(title.isEmpty() ? fallback : title,
+                               details.isEmpty() ? "Local audio" : details.join("  ·  "),
+                               fmtParts.join("  ·  "));
+    });
+    process->start(ffprobe, {"-v", "quiet", "-print_format", "json",
+                             "-show_format", "-show_streams", path});
 }
 
 void MainWindow::refreshLocalPlaylist()
@@ -1752,11 +2129,10 @@ void MainWindow::advanceLocalTrack()
 {
     if (shuffleEnabled_)
     {
-        // Consume a pre-shuffled cycle rather than drawing a new random track
-        // each time; this avoids repeats until the cycle is exhausted.
         if (!shuffleQueue_.isEmpty())
         {
-            playLocalTrack(shuffleQueue_.takeFirst());
+            const int next = shuffleQueue_.takeFirst();
+            playlist_->setCurrentRow(next);
         }
         else if (repeatAll_ && !audioFiles_.isEmpty())
         {
@@ -1771,29 +2147,33 @@ void MainWindow::advanceLocalTrack()
             {
                 shuffleQueue_.swapItemsAt(index, QRandomGenerator::global()->bounded(index + 1));
             }
-            playLocalTrack(shuffleQueue_.isEmpty()
-                               ? playlist_->currentRow() : shuffleQueue_.takeFirst());
+            const int next = shuffleQueue_.isEmpty() ? playlist_->currentRow() : shuffleQueue_.takeFirst();
+            if (next == playlist_->currentRow()) playLocalTrack(next);
+            else playlist_->setCurrentRow(next);
         }
         else
         {
             status_->setText("PLAYBACK COMPLETE");
             playPause_->setText("▶");
+            display_->setState("STOPPED");
         }
         return;
     }
     const int current = playlist_->currentRow();
     if (current + 1 < audioFiles_.size())
     {
-        playLocalTrack(current + 1);
+        playlist_->setCurrentRow(current + 1);
     }
     else if (repeatAll_ && !audioFiles_.isEmpty())
     {
-        playLocalTrack(0);
+        if (current == 0) playLocalTrack(0);
+        else playlist_->setCurrentRow(0);
     }
     else
     {
         status_->setText("PLAYBACK COMPLETE");
         playPause_->setText("▶");
+        display_->setState("STOPPED");
     }
 }
 
@@ -1841,166 +2221,27 @@ void MainWindow::chooseEqualizerPreset()
                                           : QString("QPushButton { background: %1; }")
                                                 .arg(theme_.value("accent").toString()));
             QSettings().setValue("playback/equalizer", preset);
-            if (sourceMode_ == SourceMode::Local && playlist_->currentRow() >= 0)
+            player_.setEqualizerPreset(presetIndex);
+            if (sourceMode_ == SourceMode::Local && pcmActive_ && currentLocalIndex_ >= 0)
             {
-                prepareLocalPlayback(playlist_->currentRow(), mediaPlayer_->position());
+                const qint64 posMs = pcmAudioSink_
+                                         ? (localSeekBaseMs_ + pcmAudioSink_->processedUSecs() / 1000)
+                                         : localSeekBaseMs_;
+                startPcmPipeline(audioFiles_.at(currentLocalIndex_), posMs, false);
+                probeLocalMetadata(audioFiles_.at(currentLocalIndex_), ++probeGeneration_);
             }
-            else if (sourceMode_ == SourceMode::Disc)
+            else if (sourceMode_ == SourceMode::Radio && pcmActive_ && radioIndex_ >= 0)
             {
-                player_.setEqualizerPreset(presetIndex);
+                playRadioStation(radioIndex_);
+            }
+            else
+            {
                 status_->setText(QString("SOUND PRESET  ·  %1").arg(preset.toUpper()));
             }
-            else if (sourceMode_ == SourceMode::Radio)
-            {
-                if (radioIndex_ >= 0)
-                {
-                    playRadioStation(radioIndex_);
-                }
-            }
-            player_.setEqualizerPreset(presetIndex);
         });
     }
     menu->setAttribute(Qt::WA_DeleteOnClose);
     menu->popup(equalizer_->mapToGlobal(QPoint(0, equalizer_->height())));
-}
-
-void MainWindow::prepareLocalPlayback(int index, qint64 position)
-{
-    if (index < 0 || index >= audioFiles_.size())
-    {
-        return;
-    }
-
-    mediaPlayer_->stop();
-    playPause_->setEnabled(false);
-    // Incrementing the generation makes any older FFmpeg completion callback
-    // harmless if the user changes tracks, presets, or source while it runs.
-    ++equalizerGeneration_;
-    const int generation = equalizerGeneration_;
-    if (equalizerProcess_)
-    {
-        if (equalizerProcess_->state() != QProcess::NotRunning)
-        {
-            equalizerProcess_->kill();
-            equalizerProcess_->waitForFinished();
-        }
-        equalizerProcess_->deleteLater();
-        equalizerProcess_ = nullptr;
-    }
-    if (!equalizerTemporaryPath_.isEmpty())
-    {
-        QFile::remove(equalizerTemporaryPath_);
-        equalizerTemporaryPath_.clear();
-    }
-
-    const QString sourcePath = audioFiles_.at(index);
-    if (equalizerPreset_ == "Flat")
-    {
-        playPause_->setEnabled(true);
-        status_->setText(QString("PLAYING  ·  %1").arg(QFileInfo(sourcePath).completeBaseName()));
-        pendingSeekMs_ = position;
-        mediaPlayer_->setSource(QUrl::fromLocalFile(sourcePath));
-        mediaPlayer_->play();
-        return;
-    }
-
-    const QString cacheRoot = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    const QString outputDirectory = QDir(cacheRoot).filePath("equalized");
-    if (cacheRoot.isEmpty() || !QDir().mkpath(outputDirectory))
-    {
-        status_->setText("CANNOT CREATE EQUALIZER CACHE");
-        return;
-    }
-    const QFileInfo sourceInfo(sourcePath);
-    const QByteArray cacheKey = QCryptographicHash::hash(
-        QString("%1|%2|%3|%4")
-            .arg(sourceInfo.absoluteFilePath())
-            .arg(sourceInfo.size())
-            .arg(sourceInfo.lastModified().toMSecsSinceEpoch())
-            .arg(equalizerPreset_)
-            .toUtf8(),
-        QCryptographicHash::Sha256).toHex();
-    const QString outputPath =
-        QDir(outputDirectory).filePath(QString::fromLatin1(cacheKey) + ".wav");
-    const QString temporaryPath = outputPath + ".part.wav";
-    const auto startPlayback = [this, index, position, generation](const QString &path) {
-        if (generation != equalizerGeneration_ || index != playlist_->currentRow())
-        {
-            return;
-        }
-        playPause_->setEnabled(true);
-        pendingSeekMs_ = position;
-        status_->setText(QString("PLAYING  ·  %1")
-                             .arg(QFileInfo(audioFiles_.at(index)).completeBaseName()));
-        mediaPlayer_->setSource(QUrl::fromLocalFile(path));
-        mediaPlayer_->play();
-    };
-    // Reuse only a completed cache file; the ".part.wav" path below is never
-    // played and is atomically promoted after FFmpeg exits successfully.
-    if (QFileInfo::exists(outputPath) && QFileInfo(outputPath).size() > 44)
-    {
-        playPause_->setEnabled(true);
-        startPlayback(outputPath);
-        return;
-    }
-
-    const QString filter = equalizerFilter();
-    auto *process = new QProcess(this);
-    equalizerProcess_ = process;
-    equalizerTemporaryPath_ = temporaryPath;
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, startPlayback, outputPath, temporaryPath, generation](int exitCode,
-                                                                   QProcess::ExitStatus) {
-        const QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
-        process->deleteLater();
-        if (equalizerProcess_ == process)
-        {
-            equalizerProcess_ = nullptr;
-        }
-        if (generation != equalizerGeneration_)
-        {
-            QFile::remove(temporaryPath);
-            return;
-        }
-        equalizerTemporaryPath_.clear();
-        if (exitCode != 0 || !QFileInfo::exists(temporaryPath)
-            || QFileInfo(temporaryPath).size() <= 44)
-        {
-            QFile::remove(temporaryPath);
-            playPause_->setEnabled(true);
-            status_->setText(error.isEmpty() ? "EQUALIZER PROCESSING FAILED" : error);
-            return;
-        }
-        QFile::remove(outputPath);
-        if (!QFile::rename(temporaryPath, outputPath))
-        {
-            QFile::remove(temporaryPath);
-            playPause_->setEnabled(true);
-            status_->setText("COULD NOT SAVE EQUALIZED AUDIO");
-            return;
-        }
-        startPlayback(outputPath);
-    });
-    connect(process, &QProcess::errorOccurred, this, [this, process, generation] {
-        if (generation == equalizerGeneration_)
-        {
-            status_->setText(process->errorString());
-            if (process->error() == QProcess::FailedToStart)
-            {
-                QFile::remove(equalizerTemporaryPath_);
-                equalizerTemporaryPath_.clear();
-                equalizerProcess_ = nullptr;
-                playPause_->setEnabled(true);
-                process->deleteLater();
-            }
-        }
-    });
-    process->setProgram(QString::fromUtf8(FFMPEG_EXECUTABLE));
-    process->setArguments({"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                           "-i", sourcePath, "-vn", "-af", filter, "-c:a", "pcm_s16le",
-                           "-ar", "44100", "-ac", "2", temporaryPath});
-    status_->setText(QString("APPLYING EQ  ·  %1").arg(equalizerPreset_.toUpper()));
-    process->start();
 }
 
 QString MainWindow::equalizerFilter() const
@@ -2022,26 +2263,34 @@ QString MainWindow::equalizerFilter() const
                "equalizer=f=1500:width_type=q:width=1:g=4,"
                "equalizer=f=4000:width_type=q:width=1:g=1";
     }
-    return "equalizer=f=120:width_type=q:width=1:g=-1,"
-           "equalizer=f=3000:width_type=q:width=1:g=2,"
-           "equalizer=f=8000:width_type=q:width=1:g=4";
+    if (equalizerPreset_ == "Bright")
+    {
+        return "equalizer=f=120:width_type=q:width=1:g=-1,"
+               "equalizer=f=3000:width_type=q:width=1:g=2,"
+               "equalizer=f=8000:width_type=q:width=1:g=4";
+    }
+    return QString();
 }
 
-void MainWindow::startRadioPipeline(const QString &stream)
+QString MainWindow::formatEqTag() const
 {
-    stopRadioPipeline();
+    return QString("EQ · %1").arg(equalizerPreset_.toUpper());
+}
+
+void MainWindow::startPcmPipeline(const QString &source, qint64 seekMs, bool isLive)
+{
+    stopPcmPipeline();
     const QAudioDevice device = QMediaDevices::defaultAudioOutput();
     if (device.isNull())
     {
         status_->setText("NO AUDIO OUTPUT DEVICE");
+        display_->setState("ERROR");
         return;
     }
 
     const QAudioFormat format = device.preferredFormat();
     QString codec;
     QString rawFormat;
-    // FFmpeg must emit the device's exact sample representation because this
-    // pipeline bypasses QMediaPlayer and feeds raw PCM directly to QAudioSink.
     switch (format.sampleFormat())
     {
     case QAudioFormat::UInt8:
@@ -2062,108 +2311,142 @@ void MainWindow::startRadioPipeline(const QString &stream)
         break;
     default:
         status_->setText("AUDIO OUTPUT FORMAT IS NOT SUPPORTED");
+        display_->setState("ERROR");
         return;
     }
 
+    const int gen = ++pipelineGeneration_;
+    pcmFormat_ = format;
+    pcmIsLive_ = isLive;
+    pcmActive_ = true;
+    pcmPaused_ = false;
+    pcmEofHandled_ = false;
+    localSeekBaseMs_ = isLive ? 0 : qMax<qint64>(0, seekMs);
+    lastDisplayedSecond_ = -1;
+    spectrum_.reset();
+
     auto *sink = new QAudioSink(device, format, this);
+    sink->setBufferSize(qMax(16384, format.bytesPerFrame() * format.sampleRate() / 5)); // ~200ms
     sink->setVolume(volumeDial_->value() / 100.0);
-    radioAudioSink_ = sink;
+    pcmAudioSink_ = sink;
+    pcmOutputDevice_ = sink->start();
+
     auto *process = new QProcess(this);
-    radioProcess_ = process;
-    connect(process, &QProcess::started, this, [this, process, sink] {
-        if (radioProcess_ == process && radioAudioSink_ == sink)
-        {
-            sink->start(process);
-        }
-    });
-    connect(sink, &QAudioSink::stateChanged, this, [this, sink](QAudio::State state) {
-        if (radioAudioSink_ != sink)
+    process->setProcessChannelMode(QProcess::SeparateChannels);
+    pcmProcess_ = process;
+
+    connect(sink, &QAudioSink::stateChanged, this, [this, sink, gen](QAudio::State state) {
+        if (gen != pipelineGeneration_ || pcmAudioSink_ != sink)
         {
             return;
         }
-        if (state == QAudio::ActiveState)
+        if (state == QAudio::ActiveState && !pcmPaused_)
         {
-            status_->setText("ON AIR");
-            display_->setState("ON AIR");
+            const QString activeState = pcmIsLive_ ? "ON AIR" : "Playing";
+            status_->setText(activeState.toUpper());
+            display_->setState(activeState);
         }
-        else if (state == QAudio::SuspendedState)
+        else if (sink->error() != QAudio::NoError)
         {
-            status_->setText("PAUSED");
-            display_->setState("Paused");
-        }
-        if (sink->error() != QAudio::NoError)
-        {
-            status_->setText("RADIO AUDIO OUTPUT FAILED");
+            status_->setText("AUDIO OUTPUT FAILED");
             display_->setState("ERROR");
-            stopRadioPipeline();
+            stopPcmPipeline();
         }
     });
-    connect(process, &QProcess::readyReadStandardError, this, [this, process] {
-        const QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
-        if (!error.isEmpty() && radioProcess_ == process)
-        {
-            status_->setText(error);
-        }
-    });
+
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, sink](int exitCode, QProcess::ExitStatus) {
+            [this, process, gen](int exitCode, QProcess::ExitStatus) {
         const QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
-        if (radioProcess_ != process)
+        printf("FFmpeg exited with code %d, error: %s\n", exitCode, qUtf8Printable(error));
+        if (gen != pipelineGeneration_ || pcmProcess_ != process)
+        {
+            process->deleteLater();
+            return;
+        }
+        // Drain any remaining buffered output before tearing down.
+        pumpPcmAudio();
+        const bool failed = exitCode != 0;
+        const bool wasLive = pcmIsLive_;
+        pcmProcess_ = nullptr;
+        process->deleteLater();
+        if (failed)
+        {
+            stopPcmPipeline();
+            status_->setText(error.isEmpty() ? (wasLive ? "RADIO STREAM FAILED" : "PLAYBACK FAILED") : error);
+            display_->setState("ERROR");
+            playPause_->setText("▶");
+            return;
+        }
+        if (!pcmEofHandled_)
+        {
+            pcmEofHandled_ = true;
+            QTimer::singleShot(250, this, [this, gen, wasLive] {
+                if (gen != pipelineGeneration_)
+                {
+                    return;
+                }
+                stopPcmPipeline();
+                if (wasLive && sourceMode_ == SourceMode::Radio)
+                {
+                    skipRadio(1);
+                }
+                else if (!wasLive && sourceMode_ == SourceMode::Local)
+                {
+                    advanceLocalTrack();
+                }
+            });
+        }
+    });
+
+    connect(process, &QProcess::errorOccurred, this,
+            [this, process, gen](QProcess::ProcessError error) {
+        if (gen != pipelineGeneration_ || pcmProcess_ != process)
         {
             return;
         }
-        radioProcess_ = nullptr;
-        radioAudioSink_ = nullptr;
-        sink->stop();
-        sink->deleteLater();
-        process->deleteLater();
-        if (sourceMode_ == SourceMode::Radio && exitCode != 0)
+        if (error == QProcess::FailedToStart)
         {
-            status_->setText(error.isEmpty() ? "RADIO STREAM FAILED" : error);
+            const QString msg = process->errorString();
+            stopPcmPipeline();
+            status_->setText(msg);
             display_->setState("ERROR");
             playPause_->setText("▶");
         }
-        else if (sourceMode_ == SourceMode::Radio)
-        {
-            skipRadio(1);
-        }
     });
-    connect(process, &QProcess::errorOccurred, this,
-            [this, process, sink](QProcess::ProcessError error) {
-        if (radioProcess_ == process)
-        {
-            status_->setText(process->errorString());
-            display_->setState("ERROR");
-            if (error == QProcess::FailedToStart)
-            {
-                radioProcess_ = nullptr;
-                radioAudioSink_ = nullptr;
-                sink->stop();
-                sink->deleteLater();
-                process->deleteLater();
-                playPause_->setText("▶");
-            }
-        }
-    });
+
+    QStringList args{"-hide_banner", "-loglevel", "error", "-nostdin"};
+    if (!isLive && seekMs > 0)
+    {
+        args << "-ss" << QString::number(seekMs / 1000.0, 'f', 3);
+    }
+    args << "-i" << source << "-vn";
+    const QString filter = equalizerFilter();
+    if (!filter.isEmpty())
+    {
+        args << "-af" << filter;
+    }
+    args << "-ac" << QString::number(format.channelCount())
+         << "-ar" << QString::number(format.sampleRate())
+         << "-acodec" << codec
+         << "-f" << rawFormat
+         << "pipe:1";
+
     process->setProgram(QString::fromUtf8(FFMPEG_EXECUTABLE));
-    // pipe:1 is a headerless PCM stream; channel count and sample rate match
-    // the QAudioSink format selected above.
-    process->setArguments({"-hide_banner", "-loglevel", "error", "-nostdin", "-i", stream,
-                           "-vn", "-af", equalizerFilter(), "-ac", QString::number(
-                               format.channelCount()), "-ar", QString::number(format.sampleRate()),
-                           "-acodec", codec, "-f", rawFormat, "pipe:1"});
+    process->setArguments(args);
     process->start();
 }
 
-void MainWindow::stopRadioPipeline()
+void MainWindow::stopPcmPipeline()
 {
-    QAudioSink *sink = radioAudioSink_;
-    QProcess *process = radioProcess_;
-    // Clear the active identities before stopping either object: stop/kill can
-    // emit state or finished signals synchronously, and those handlers must
-    // recognize that this pipeline is already obsolete.
-    radioAudioSink_ = nullptr;
-    radioProcess_ = nullptr;
+    ++pipelineGeneration_;
+    QAudioSink *sink = pcmAudioSink_;
+    QProcess *process = pcmProcess_;
+    pcmAudioSink_ = nullptr;
+    pcmOutputDevice_ = nullptr;
+    pcmProcess_ = nullptr;
+    pcmActive_ = false;
+    pcmPaused_ = false;
+    pcmEofHandled_ = false;
     if (sink)
     {
         sink->stop();
@@ -2180,9 +2463,40 @@ void MainWindow::stopRadioPipeline()
     }
 }
 
-QString MainWindow::formatTime(int seconds)
+void MainWindow::pumpPcmAudio()
 {
-    return QString("%1:%2")
-        .arg(seconds / 60, 2, 10, QChar('0'))
-        .arg(seconds % 60, 2, 10, QChar('0'));
+    if (!pcmAudioSink_ || !pcmOutputDevice_ || !pcmProcess_ || pcmPaused_)
+    {
+        return;
+    }
+    const qint64 freeBytes = pcmAudioSink_->bytesFree();
+    const qint64 availBytes = pcmProcess_->bytesAvailable();
+    if (freeBytes <= 0 || availBytes <= 0)
+    {
+        return;
+    }
+    const int frameBytes = qMax(1, pcmFormat_.bytesPerFrame());
+    const qint64 toRead = (qMin(freeBytes, availBytes) / frameBytes) * frameBytes;
+    if (toRead <= 0)
+    {
+        return;
+    }
+    const QByteArray chunk = pcmProcess_->read(toRead);
+    if (chunk.isEmpty())
+    {
+        return;
+    }
+    pcmOutputDevice_->write(chunk);
+
+    SpectrumAnalyzer::SampleFormat fmt = SpectrumAnalyzer::SampleFormat::Int16;
+    switch (pcmFormat_.sampleFormat())
+    {
+    case QAudioFormat::UInt8: fmt = SpectrumAnalyzer::SampleFormat::UInt8; break;
+    case QAudioFormat::Int16: fmt = SpectrumAnalyzer::SampleFormat::Int16; break;
+    case QAudioFormat::Int32: fmt = SpectrumAnalyzer::SampleFormat::Int32; break;
+    case QAudioFormat::Float: fmt = SpectrumAnalyzer::SampleFormat::Float; break;
+    default: break;
+    }
+    spectrum_.pushPcm(chunk.constData(), chunk.size(),
+                      pcmFormat_.channelCount(), pcmFormat_.sampleRate(), fmt);
 }

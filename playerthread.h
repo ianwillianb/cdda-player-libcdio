@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QThread>
+#include <QVector>
 #include <atomic>
 
 /**
@@ -53,6 +54,9 @@ signals:
     /** @brief Reports track number, elapsed and total seconds, and playback state. */
     void playbackInfoChanged(int track, int elapsedSeconds, int totalSeconds,
                              const QString &state);
+
+    /** @brief Reports normalized FFT spectrum levels and peak-hold values. */
+    void spectrumChanged(const QVector<float> &levels, const QVector<float> &peaks);
 
     /** @brief Reports a user-facing playback-state change. */
     void statusChanged(const QString &status);

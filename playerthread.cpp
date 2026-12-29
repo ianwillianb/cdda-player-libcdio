@@ -1,4 +1,5 @@
 #include "playerthread.h"
+#include "fftspectrum.h"
 
 #include <cdio/cdio.h>
 #include <cdio/audio.h>
@@ -186,6 +187,7 @@ void PlayerThread::run()
     bool trackAnnounced = false;
     std::uint8_t buffer[AudioSectorBytes];
     std::array<Biquad, 3> equalizer;
+    SpectrumAnalyzer spectrum;
     int configuredPreset = -1;
 
     emit statusChanged("Playing");
@@ -312,6 +314,14 @@ void PlayerThread::run()
         {
             emit errorOccurred("Audio output stopped unexpectedly.");
             break;
+        }
+
+        spectrum.pushPcm(reinterpret_cast<const char *>(buffer), AudioSectorBytes,
+                         2, 44100, SpectrumAnalyzer::SampleFormat::Int16);
+        if ((position - starts[index]) % 3 == 0)
+        {
+            spectrum.compute(true);
+            emit spectrumChanged(spectrum.levels(), spectrum.peaks());
         }
 
         ++position;
