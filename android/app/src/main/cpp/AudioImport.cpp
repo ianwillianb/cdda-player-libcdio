@@ -21,12 +21,13 @@ constexpr std::uint32_t SectorBytes = 2352;
 constexpr std::uint32_t CdFramesPerSecond = 75;
 constexpr std::uint32_t IsoSectorBytes = 2048;
 
-/** A CUE track's backing file, INDEX 01 start, and audio/data classification. */
+/** A CUE track's backing file, INDEX 01 start, audio/data classification, and byte order. */
 struct CueTrack
 {
     fs::path source;
     int startFrame = 0;
     bool audio = false;
+    bool bigEndian = false;
 };
 
 std::string lowerExtension(const fs::path &path)
@@ -87,7 +88,10 @@ int parseCueTime(const std::string &value)
     int seconds = 0;
     int frames = 0;
     if (std::sscanf(value.c_str(), "%d:%d:%d", &minutes, &seconds, &frames) != 3
-        || seconds >= static_cast<int>(CdFramesPerSecond)
+        || minutes < 0
+        || seconds < 0
+        || seconds >= 60
+        || frames < 0
         || frames >= static_cast<int>(CdFramesPerSecond))
     {
         throw std::runtime_error("The CUE sheet contains an invalid INDEX 01 time.");
@@ -111,10 +115,15 @@ std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir
     std::vector<CueTrack> tracks;
     fs::path source;
     bool currentTrackIsAudio = false;
+    bool currentFileIsBigEndian = false;
     std::string line;
     while (std::getline(cue, line))
     {
-        const auto first = line.find_first_not_of(" \t\r");
+        while (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+        const auto first = line.find_first_not_of(" \t");
         if (first == std::string::npos)
         {
             continue;
@@ -128,7 +137,11 @@ std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         if (split != std::string::npos)
         {
-            value = line.substr(line.find_first_not_of(" \t", split));
+            const auto valueStart = line.find_first_not_of(" \t", split);
+            if (valueStart != std::string::npos)
+            {
+                value = line.substr(valueStart);
+            }
         }
 
         if (keyword == "FILE")
@@ -138,14 +151,36 @@ std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir
                                       ? std::string::npos
                                       : value.find('"', quoteStart + 1);
             std::string filename;
+            std::string fileType;
             if (quoteStart != std::string::npos && quoteEnd != std::string::npos)
             {
                 filename = value.substr(quoteStart + 1, quoteEnd - quoteStart - 1);
+                const auto typeStart = value.find_first_not_of(" \t", quoteEnd + 1);
+                if (typeStart != std::string::npos)
+                {
+                    const auto typeEnd = value.find_first_of(" \t", typeStart);
+                    fileType = value.substr(typeStart, typeEnd - typeStart);
+                }
             }
             else
             {
-                filename = value.substr(0, value.find_first_of(" \t"));
+                const auto nameEnd = value.find_first_of(" \t");
+                filename = value.substr(0, nameEnd);
+                if (nameEnd != std::string::npos)
+                {
+                    const auto typeStart = value.find_first_not_of(" \t", nameEnd);
+                    if (typeStart != std::string::npos)
+                    {
+                        const auto typeEnd = value.find_first_of(" \t", typeStart);
+                        fileType = value.substr(typeStart, typeEnd - typeStart);
+                    }
+                }
             }
+            std::transform(fileType.begin(), fileType.end(), fileType.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            // Standard CUE BINARY images store little-endian PCM matching WAV;
+            // only MOTOROLA images store big-endian 16-bit samples.
+            currentFileIsBigEndian = fileType == "MOTOROLA";
             std::replace(filename.begin(), filename.end(), '\\', '/');
             const fs::path cueReference(filename);
             const fs::path cueDirectory =
@@ -166,9 +201,12 @@ std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir
             std::transform(mode.begin(), mode.end(), mode.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             currentTrackIsAudio = mode.find("AUDIO") != std::string::npos;
-            tracks.push_back({source, 0, currentTrackIsAudio});
+            tracks.push_back({source, 0, currentTrackIsAudio, currentFileIsBigEndian});
         }
-        else if (keyword == "INDEX" && value.rfind("01", 0) == 0 && !tracks.empty())
+        else if (keyword == "INDEX"
+                 && value.rfind("01", 0) == 0
+                 && (value.size() == 2 || value[2] == ' ' || value[2] == '\t')
+                 && !tracks.empty())
         {
             const auto timeStart = value.find_first_not_of(" \t", 2);
             if (timeStart != std::string::npos)
@@ -258,12 +296,15 @@ std::vector<std::string> extractCue(
             {
                 throw std::runtime_error("The BIN image ended before a CUE track finished.");
             }
-            // Raw CDDA stores each 16-bit sample most-significant byte first;
-            // the generated PCM WAV requires little-endian samples.
-            for (std::streamsize byte = 0; byte + 1 < chunk; byte += 2)
+            // Only MOTOROLA CUE images store big-endian 16-bit samples;
+            // BINARY images are already little-endian PCM as required by WAV.
+            if (track.bigEndian)
             {
-                std::swap(buffer[static_cast<std::size_t>(byte)],
-                          buffer[static_cast<std::size_t>(byte + 1)]);
+                for (std::streamsize byte = 0; byte + 1 < chunk; byte += 2)
+                {
+                    std::swap(buffer[static_cast<std::size_t>(byte)],
+                              buffer[static_cast<std::size_t>(byte + 1)]);
+                }
             }
             output.write(buffer.data(), chunk);
             remaining -= static_cast<std::uint32_t>(chunk);
