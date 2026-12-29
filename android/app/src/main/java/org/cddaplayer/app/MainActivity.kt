@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,26 +28,35 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.PopupMenu
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.random.Random
 
 class MainActivity : Activity() {
     private data class AudioItem(
         val file: File,
         val title: String,
         val artist: String,
-        val album: String
+        val album: String,
+        val bitrate: String
     ) {
         val detail: String
             get() = listOf(artist, album).filter(String::isNotBlank).joinToString("  ·  ")
+
+        val format: String
+            get() = listOf(file.extension.uppercase() + " AUDIO", bitrate)
+                .filter(String::isNotBlank)
+                .joinToString("  ·  ")
     }
 
     private val importer = Executors.newSingleThreadExecutor()
-    private val radioWorker = Executors.newSingleThreadExecutor()
+    private val radioWorker = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val items = mutableListOf<AudioItem>()
+    private val shuffleQueue = mutableListOf<Int>()
     private val themedButtons = mutableListOf<Button>()
     private val themedLabels = mutableListOf<TextView>()
     private var countries = emptyList<RadioCountry>()
@@ -57,10 +67,23 @@ class MainActivity : Activity() {
     private var currentRadioIndex = -1
     private var isRadioMode = false
     private var playingRadio = false
+    private var shuffleEnabled = false
+    private var volumeLevel = 0.72f
+    private var eqPreset = "Flat"
+    private var currentDurationMs = 0
+    private var seeking = false
+    private var countryRequestGeneration = 0
+    private var cityRequestGeneration = 0
+    private var stationRequestGeneration = 0
+    private var countryTimeout: Runnable? = null
+    private var cityTimeout: Runnable? = null
+    private var stationTimeout: Runnable? = null
+    private var radioRetryAction: (() -> Unit)? = null
     private lateinit var themes: List<PlayerTheme>
     private lateinit var currentTheme: PlayerTheme
     private lateinit var preferences: SharedPreferences
     private var player: MediaPlayer? = null
+    private var equalizer: Equalizer? = null
     private var playerPrepared = false
     private var currentIndex = -1
     private var repeatAll = false
@@ -70,6 +93,9 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var itemList: ListView
     private lateinit var playButton: Button
+    private lateinit var stopButton: Button
+    private lateinit var previousButton: Button
+    private lateinit var nextButton: Button
     private lateinit var loadButton: Button
     private lateinit var modeButton: Button
     private lateinit var themeButton: Button
@@ -82,6 +108,21 @@ class MainActivity : Activity() {
     private lateinit var displayCaption: TextView
     private lateinit var libraryHeading: TextView
     private lateinit var libraryCount: TextView
+    private lateinit var trackCard: LinearLayout
+    private lateinit var trackTitle: TextView
+    private lateinit var trackDetail: TextView
+    private lateinit var trackFormat: TextView
+    private lateinit var trackProgress: SeekBar
+    private lateinit var elapsedLabel: TextView
+    private lateinit var durationLabel: TextView
+    private lateinit var spectrumMeter: SpectrumMeterView
+    private lateinit var discArt: DiscArtView
+    private lateinit var volumeDial: VolumeDialView
+    private lateinit var volumeValue: TextView
+    private lateinit var volumeLabel: TextView
+    private lateinit var shuffleButton: Button
+    private lateinit var soundButton: Button
+    private lateinit var cityRetryButton: Button
     private lateinit var radioSelectors: LinearLayout
     private lateinit var countrySpinner: Spinner
     private lateinit var citySpinner: Spinner
@@ -91,7 +132,16 @@ class MainActivity : Activity() {
             val activePlayer = player
             if (activePlayer != null && activePlayer.isPlaying) {
                 if (!playingRadio) {
-                    display.text = displayText(activePlayer.currentPosition, activePlayer.duration)
+                    val position = activePlayer.currentPosition
+                    currentDurationMs = activePlayer.duration.coerceAtLeast(0)
+                    display.text = displayText(position, currentDurationMs)
+                    if (!seeking && currentDurationMs > 0) {
+                        trackProgress.progress = (
+                            position.toLong() * trackProgress.max / currentDurationMs
+                        ).toInt().coerceIn(0, trackProgress.max)
+                        elapsedLabel.text = formatTime(position / 1000)
+                        durationLabel.text = formatTime(currentDurationMs / 1000)
+                    }
                 }
                 mainHandler.postDelayed(this, 500)
             }
@@ -108,14 +158,21 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         themes = ThemeCatalog.load(assets)
         preferences = getSharedPreferences("player-appearance", MODE_PRIVATE)
-        val savedTheme = preferences.getString("theme", "silver")
+        val savedTheme = preferences.getString("theme", "graphite")
         currentTheme = themes.firstOrNull { it.id == savedTheme } ?: themes.first()
+        volumeLevel = preferences.getFloat("volume", 0.72f).coerceIn(0f, 1f)
+        shuffleEnabled = preferences.getBoolean("shuffle", false)
+        eqPreset = preferences.getString("eq-preset", "Flat") ?: "Flat"
         createInterface()
         applyTheme(currentTheme, save = false)
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(progressUpdater)
+        countryTimeout?.let { mainHandler.removeCallbacks(it) }
+        cityTimeout?.let { mainHandler.removeCallbacks(it) }
+        stationTimeout?.let { mainHandler.removeCallbacks(it) }
+        releaseEqualizer()
         player?.release()
         player = null
         importer.shutdownNow()
@@ -212,7 +269,18 @@ class MainActivity : Activity() {
             typeface = Typeface.create("monospace", Typeface.NORMAL)
             includeFontPadding = false
         }
-        displayCard.addView(display)
+        spectrumMeter = SpectrumMeterView(this).apply {
+            setPalette(Color.parseColor(currentTheme.accent), Color.parseColor(currentTheme.border))
+        }
+        val lcdReadout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        lcdReadout.addView(spectrumMeter, LinearLayout.LayoutParams(dp(66), dp(48)).apply {
+            marginEnd = dp(12)
+        })
+        lcdReadout.addView(display, LinearLayout.LayoutParams(0, dp(58), 1f))
+        displayCard.addView(lcdReadout)
         metadata = TextView(this).apply {
             text = "Ready when you are"
             textSize = 11f
@@ -280,6 +348,118 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
         ).apply { topMargin = dp(12) })
         configureRadioSpinners()
+        cityRetryButton = makeButton("RETRY CITY SEARCH").apply {
+            textSize = 9f
+            visibility = View.GONE
+            setOnClickListener { radioRetryAction?.invoke() }
+        }
+        panel.addView(cityRetryButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(38)
+        ).apply { topMargin = dp(5) })
+
+        trackCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = trackCardBackground(currentTheme)
+        }
+        discArt = DiscArtView(this)
+        trackCard.addView(discArt, LinearLayout.LayoutParams(dp(74), dp(74)).apply {
+            marginEnd = dp(12)
+        })
+        val trackInfo = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        trackTitle = TextView(this).apply {
+            text = "Nothing playing"
+            textSize = 15f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            setTextColor(Color.parseColor(currentTheme.text))
+        }
+        trackDetail = TextView(this).apply {
+            text = "Select a track or station"
+            textSize = 12f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor(currentTheme.text))
+            alpha = 0.82f
+        }
+        trackFormat = TextView(this).apply {
+            text = "DIGITAL AUDIO"
+            textSize = 9f
+            letterSpacing = 0.08f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor(currentTheme.text))
+            alpha = 0.68f
+        }
+        trackInfo.addView(trackTitle)
+        trackInfo.addView(trackDetail, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(3) })
+        trackInfo.addView(trackFormat, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(3) })
+        val trackTimeline = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        elapsedLabel = TextView(this).apply {
+            text = "00:00"
+            textSize = 9f
+            setTextColor(Color.parseColor(currentTheme.text))
+        }
+        durationLabel = TextView(this).apply {
+            text = "00:00"
+            textSize = 9f
+            setTextColor(Color.parseColor(currentTheme.text))
+        }
+        trackProgress = SeekBar(this).apply {
+            max = 1000
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(currentTheme.accent)
+            )
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(currentTheme.border)
+            )
+            thumbTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(currentTheme.accent)
+            )
+        }
+        trackTimeline.addView(elapsedLabel)
+        trackTimeline.addView(trackProgress, LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+            marginStart = dp(7)
+            marginEnd = dp(7)
+        })
+        trackTimeline.addView(durationLabel)
+        trackInfo.addView(trackTimeline)
+        trackCard.addView(trackInfo, LinearLayout.LayoutParams(0, dp(90), 1f))
+        panel.addView(trackCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(112)
+        ).apply { topMargin = dp(10) })
+        trackProgress.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser && currentDurationMs > 0) {
+                    val position = currentDurationMs.toLong() * progress / 1000
+                    elapsedLabel.text = formatTime((position / 1000).toInt())
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar) {
+                seeking = true
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                if (playerPrepared && !playingRadio && currentDurationMs > 0) {
+                    player?.seekTo(currentDurationMs * seekBar.progress / 1000)
+                }
+                seeking = false
+            }
+        })
 
         val libraryHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -323,60 +503,149 @@ class MainActivity : Activity() {
             if (isRadioMode) playRadioStation(position) else startPlayback(position)
         }
 
+        val controlDeck = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val controlColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        controls.addView(makeButton("PREV").apply {
-            textSize = 9f
+        previousButton = makeButton("|◀").apply {
+            textSize = 16f
             setOnClickListener { previousTrack() }
-        }, controlParams())
+        }
+        controls.addView(previousButton, controlParams())
         playButton = makeButton("▶").apply {
-            textSize = 19f
+            textSize = 21f
             setOnClickListener { togglePlayback() }
         }
         controls.addView(playButton, controlParams(1.2f))
-        controls.addView(makeButton("STOP").apply {
-            textSize = 9f
+        stopButton = makeButton("■").apply {
+            textSize = 17f
             setOnClickListener { stopPlayback() }
-        }, controlParams())
-        controls.addView(makeButton("NEXT").apply {
-            textSize = 9f
+        }
+        controls.addView(stopButton, controlParams())
+        nextButton = makeButton("▶|").apply {
+            textSize = 16f
             setOnClickListener { nextTrack() }
-        }, controlParams())
-        panel.addView(controls, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(54)
-        ).apply { topMargin = dp(10) })
+        }
+        controls.addView(nextButton, controlParams())
+        controlColumn.addView(controls, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+        ))
+
+        val features = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        repeatButton = makeButton("REPEAT ALL").apply {
+            textSize = 8f
+            minHeight = dp(36)
+        }
+        repeatButton.setOnClickListener {
+            repeatAll = !repeatAll
+            applyTheme(currentTheme, save = false)
+            status.text = if (repeatAll) "REPEAT ALL ENABLED" else "READY"
+        }
+        features.addView(repeatButton, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+            marginEnd = dp(4)
+        })
+        shuffleButton = makeButton("SHUFFLE").apply { textSize = 8f }
+        shuffleButton.setOnClickListener {
+            shuffleEnabled = !shuffleEnabled
+            shuffleQueue.clear()
+            if (shuffleEnabled) {
+                shuffleQueue += items.indices.filter { it != currentIndex }.shuffled()
+            }
+            preferences.edit().putBoolean("shuffle", shuffleEnabled).apply()
+            applyTheme(currentTheme, save = false)
+            status.text = if (shuffleEnabled) "SHUFFLE ENABLED" else "SHUFFLE DISABLED"
+        }
+        features.addView(shuffleButton, LinearLayout.LayoutParams(0, dp(36), 0.82f).apply {
+            marginStart = dp(4)
+            marginEnd = dp(4)
+        })
+        soundButton = makeButton("EQ  ·  ${eqPreset.uppercase()}").apply {
+            textSize = 8f
+            setOnClickListener { showSoundMenu() }
+        }
+        features.addView(soundButton, LinearLayout.LayoutParams(0, dp(36), 1.25f).apply {
+            marginStart = dp(4)
+        })
+        controlColumn.addView(features, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+        ).apply { topMargin = dp(7) })
+
+        volumeDial = VolumeDialView(this).apply {
+            volume = volumeLevel
+            setAccent(Color.parseColor(currentTheme.accent))
+            onVolumeChanged = { value ->
+                volumeLevel = value
+                player?.setVolume(value, value)
+                volumeValue.text = "${(value * 100).toInt()}%"
+            }
+        }
+        volumeDial.onVolumeCommitted = { value ->
+            preferences.edit().putFloat("volume", value).apply()
+        }
+        val volumeColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        volumeLabel = TextView(this).apply {
+            text = "VOLUME"
+            textSize = 9f
+            letterSpacing = 0.12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(currentTheme.text))
+            alpha = 0.8f
+        }
+        themedLabels += volumeLabel
+        volumeColumn.addView(volumeLabel, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(18)
+        ))
+        volumeColumn.addView(volumeDial, LinearLayout.LayoutParams(dp(104), dp(104)))
+        volumeValue = TextView(this).apply {
+            text = "${(volumeLevel * 100).toInt()}%"
+            textSize = 9f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(currentTheme.text))
+        }
+        volumeColumn.addView(volumeValue, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(18)
+        ))
+        controlDeck.addView(controlColumn, LinearLayout.LayoutParams(0, dp(104), 1f).apply {
+            marginEnd = dp(8)
+        })
+        controlDeck.addView(volumeColumn, LinearLayout.LayoutParams(dp(112), dp(140)))
+        panel.addView(controlDeck, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(140)
+        ).apply { topMargin = dp(12) })
 
         val footer = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
         }
-        repeatButton = makeButton("REPEAT ALL").apply {
-            textSize = 9f
-            minHeight = dp(36)
-        }
-        repeatButton.setOnClickListener {
-            repeatAll = !repeatAll
-            repeatButton.alpha = if (repeatAll) 1f else 0.78f
-            status.text = if (repeatAll) "REPEAT ALL ENABLED" else "READY"
-        }
-        footer.addView(repeatButton, LinearLayout.LayoutParams(dp(116), dp(36)))
         status = TextView(this).apply {
             text = "READY"
             textSize = 9f
-            letterSpacing = 0.1f
+            letterSpacing = 0.12f
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             setTextColor(Color.parseColor(currentTheme.text))
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        footer.addView(status, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-            marginStart = dp(8)
-        })
+        footer.addView(status, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(26)
+        ))
         panel.addView(footer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
-        ).apply { topMargin = dp(8) })
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(26)
+        ).apply { topMargin = dp(6) })
 
         setContentView(panel)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -408,10 +677,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun panelBackground(theme: PlayerTheme) = GradientDrawable().apply {
-        setColor(mixColor(Color.parseColor(theme.panelTop), Color.parseColor(theme.panelBottom), 0.16f))
-        setStroke(dp(1), Color.parseColor(theme.border))
-    }
+    private fun panelBackground(theme: PlayerTheme) = BrushedMetalDrawable(
+        Color.parseColor(theme.panelTop),
+        Color.parseColor(theme.panelBottom),
+        Color.parseColor(theme.border)
+    )
 
     private fun lcdBackground(theme: PlayerTheme = currentTheme) = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
@@ -438,10 +708,27 @@ class MainActivity : Activity() {
         setStroke(dp(1), Color.parseColor(theme.border))
     }
 
+    private fun transportButtonBackground(fill: String, edge: String) = GradientDrawable().apply {
+        cornerRadius = dp(11).toFloat()
+        setColor(Color.parseColor(fill))
+        setStroke(dp(2), Color.parseColor(edge))
+    }
+
     private fun listBackground(theme: PlayerTheme) = GradientDrawable().apply {
         cornerRadius = dp(10).toFloat()
         setColor(mixColor(Color.parseColor(theme.panelTop), Color.parseColor(theme.panelBottom), 0.24f))
         setStroke(dp(1), Color.parseColor(theme.border))
+    }
+
+    private fun trackCardBackground(theme: PlayerTheme) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(
+            mixColor(Color.parseColor(theme.panelTop), Color.parseColor(theme.buttonTop), 0.34f),
+            mixColor(Color.parseColor(theme.panelBottom), Color.parseColor(theme.buttonBottom), 0.3f)
+        )
+    ).apply {
+        cornerRadius = dp(12).toFloat()
+        setStroke(dp(1), Color.parseColor(theme.accent))
     }
 
     private fun makeButton(label: String): Button {
@@ -453,6 +740,7 @@ class MainActivity : Activity() {
             letterSpacing = 0.04f
             gravity = Gravity.CENTER
             setPadding(dp(10), 0, dp(10), 0)
+            minWidth = 0
             minHeight = dp(42)
             background = buttonBackground(currentTheme)
             stateListAnimator = null
@@ -475,10 +763,96 @@ class MainActivity : Activity() {
         menu.show()
     }
 
+    private fun showSoundMenu() {
+        val presets = listOf("Flat", "Bass Boost", "Warm", "Vocal", "Bright")
+        val menu = PopupMenu(this, soundButton)
+        presets.forEachIndexed { index, preset ->
+            menu.menu.add(0, index, index, preset).isChecked = preset == eqPreset
+        }
+        menu.setOnMenuItemClickListener { item ->
+            presets.getOrNull(item.itemId)?.let(::applySoundPreset)
+            true
+        }
+        menu.show()
+    }
+
+    private fun applySoundPreset(preset: String) {
+        eqPreset = preset
+        soundButton.text = "EQ  ·  ${preset.uppercase()}"
+        preferences.edit().putString("eq-preset", preset).apply()
+        applyTheme(currentTheme, save = false)
+        if (playerPrepared) {
+            if (!configureEqualizer()) {
+                status.text = "SOUND PRESET UNAVAILABLE ON THIS DEVICE"
+            } else {
+                status.text = "SOUND PRESET  ·  ${preset.uppercase()}"
+            }
+        } else {
+            status.text = "SOUND PRESET  ·  ${preset.uppercase()} · READY"
+        }
+    }
+
+    private fun configureEqualizer(): Boolean {
+        releaseEqualizer()
+        if (eqPreset == "Flat") return true
+        val activePlayer = player ?: return false
+        var createdEffect: Equalizer? = null
+        try {
+            val effect = Equalizer(0, activePlayer.audioSessionId)
+            createdEffect = effect
+            val range = effect.bandLevelRange
+            for (index in 0 until effect.numberOfBands.toInt()) {
+                val band = index.toShort()
+                val frequencyHz = effect.getCenterFreq(band) / 1000
+                val level = when (eqPreset) {
+                    "Bass Boost" -> when {
+                        frequencyHz < 160 -> 650
+                        frequencyHz < 500 -> 350
+                        else -> 0
+                    }
+                    "Warm" -> when {
+                        frequencyHz < 250 -> 350
+                        frequencyHz > 7_000 -> -180
+                        else -> 80
+                    }
+                    "Vocal" -> when {
+                        frequencyHz in 500..4_000 -> 380
+                        frequencyHz < 180 -> -160
+                        else -> 0
+                    }
+                    "Bright" -> when {
+                        frequencyHz > 3_000 -> 360
+                        frequencyHz < 150 -> -120
+                        else -> 0
+                    }
+                    else -> 0
+                }
+                effect.setBandLevel(
+                    band,
+                    level.coerceIn(range[0].toInt(), range[1].toInt()).toShort()
+                )
+            }
+            effect.enabled = true
+            equalizer = effect
+            return true
+        } catch (error: Exception) {
+            createdEffect?.release()
+            Log.w(TAG, "Could not enable equalizer preset $eqPreset", error)
+            status.text = "SOUND PRESET UNAVAILABLE ON THIS DEVICE"
+            return false
+        }
+    }
+
+    private fun releaseEqualizer() {
+        equalizer?.release()
+        equalizer = null
+    }
+
     private fun applyTheme(theme: PlayerTheme, save: Boolean = true) {
         currentTheme = theme
         if (::panel.isInitialized) panel.background = panelBackground(theme)
         if (::displayCard.isInitialized) displayCard.background = lcdBackground(theme)
+        if (::trackCard.isInitialized) trackCard.background = trackCardBackground(theme)
         if (::display.isInitialized) {
             display.setTextColor(Color.parseColor(theme.lcdText))
         }
@@ -496,14 +870,51 @@ class MainActivity : Activity() {
         if (::metadata.isInitialized) metadata.setTextColor(Color.parseColor(theme.lcdText))
         if (::libraryHeading.isInitialized) libraryHeading.setTextColor(Color.parseColor(theme.text))
         if (::libraryCount.isInitialized) libraryCount.setTextColor(Color.parseColor(theme.text))
+        if (::trackTitle.isInitialized) trackTitle.setTextColor(Color.parseColor(theme.text))
+        if (::trackDetail.isInitialized) trackDetail.setTextColor(Color.parseColor(theme.text))
+        if (::trackFormat.isInitialized) trackFormat.setTextColor(Color.parseColor(theme.text))
+        if (::elapsedLabel.isInitialized) elapsedLabel.setTextColor(Color.parseColor(theme.text))
+        if (::durationLabel.isInitialized) durationLabel.setTextColor(Color.parseColor(theme.text))
+        if (::volumeValue.isInitialized) volumeValue.setTextColor(Color.parseColor(theme.text))
         themedLabels.forEach { it.setTextColor(Color.parseColor(theme.text)) }
         if (::status.isInitialized) status.setTextColor(Color.parseColor(theme.text))
+        if (::discArt.isInitialized) discArt.setAccent(Color.parseColor(theme.accent))
+        if (::spectrumMeter.isInitialized) {
+            spectrumMeter.setPalette(
+                Color.parseColor(theme.accent),
+                Color.parseColor(theme.border)
+            )
+        }
+        if (::volumeDial.isInitialized) volumeDial.setAccent(Color.parseColor(theme.accent))
+        if (::trackProgress.isInitialized) {
+            trackProgress.progressTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.accent)
+            )
+            trackProgress.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.border)
+            )
+            trackProgress.thumbTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.accent)
+            )
+        }
         themedButtons.forEach { button ->
             val primary = button === playButton
-            button.background = if (primary) primaryButtonBackground(theme) else buttonBackground(theme)
+            val selected = button === repeatButton && repeatAll
+                || button === shuffleButton && shuffleEnabled
+                || button === soundButton && eqPreset != "Flat"
+            button.background = when {
+                primary -> transportButtonBackground("#173d25", "#4abb69")
+                button === stopButton -> transportButtonBackground("#49221d", "#e06151")
+                selected -> primaryButtonBackground(theme)
+                else -> buttonBackground(theme)
+            }
             button.setTextColor(
-                if (primary) contrastingText(Color.parseColor(theme.accent))
-                else Color.parseColor(theme.text)
+                when {
+                    primary -> Color.rgb(146, 255, 159)
+                    button === stopButton -> Color.rgb(255, 145, 127)
+                    selected -> contrastingText(Color.parseColor(theme.accent))
+                    else -> Color.parseColor(theme.text)
+                }
             )
         }
         if (::countrySpinner.isInitialized) {
@@ -584,6 +995,14 @@ class MainActivity : Activity() {
             ) {
                 val country = countries.getOrNull(position - 1)?.name
                 if (country == selectedCountry) return
+                cityRequestGeneration++
+                stationRequestGeneration++
+                cityTimeout?.let { mainHandler.removeCallbacks(it) }
+                stationTimeout?.let { mainHandler.removeCallbacks(it) }
+                cityTimeout = null
+                stationTimeout = null
+                radioRetryAction = null
+                cityRetryButton.visibility = View.GONE
                 stopPlayback()
                 selectedCountry = country
                 selectedCity = null
@@ -612,6 +1031,11 @@ class MainActivity : Activity() {
                     null
                 }
                 if (city == selectedCity) return
+                stationRequestGeneration++
+                stationTimeout?.let { mainHandler.removeCallbacks(it) }
+                stationTimeout = null
+                radioRetryAction = null
+                cityRetryButton.visibility = View.GONE
                 stopPlayback()
                 selectedCity = city
                 stations = emptyList()
@@ -661,6 +1085,17 @@ class MainActivity : Activity() {
 
     private fun setRadioMode(enabled: Boolean) {
         stopPlayback()
+        countryRequestGeneration++
+        cityRequestGeneration++
+        stationRequestGeneration++
+        countryTimeout?.let { mainHandler.removeCallbacks(it) }
+        cityTimeout?.let { mainHandler.removeCallbacks(it) }
+        stationTimeout?.let { mainHandler.removeCallbacks(it) }
+        countryTimeout = null
+        stationTimeout = null
+        radioRetryAction = null
+        cityTimeout = null
+        cityRetryButton.visibility = View.GONE
         isRadioMode = enabled
         modeButton.text = if (enabled) "BACK TO LOCAL AUDIO" else "OPEN INTERNET RADIO"
         display.text = if (enabled) "INTERNET RADIO\nREADY" else "TRACK --\n00:00  /  00:00"
@@ -675,6 +1110,7 @@ class MainActivity : Activity() {
             "Ready when you are"
         }
         if (enabled) {
+            cityRetryButton.visibility = View.GONE
             selectedCountry = null
             selectedCity = null
             countries = emptyList()
@@ -700,12 +1136,35 @@ class MainActivity : Activity() {
     }
 
     private fun loadCountries() {
+        val requestId = ++countryRequestGeneration
+        countryTimeout?.let { mainHandler.removeCallbacks(it) }
+        radioRetryAction = { loadCountries() }
+        cityRetryButton.text = "RETRY COUNTRY SEARCH"
+        cityRetryButton.visibility = View.GONE
+        countrySpinner.isEnabled = false
+        countrySpinner.adapter = spinnerAdapter(listOf("Loading countries..."))
+        status.text = "LOADING COUNTRIES"
+        val timeout = Runnable {
+            if (requestId == countryRequestGeneration && isRadioMode) {
+                countryTimeout = null
+                countryRequestGeneration++
+                countrySpinner.adapter = spinnerAdapter(listOf("Country search timed out"))
+                countrySpinner.isEnabled = false
+                cityRetryButton.text = "RETRY COUNTRY SEARCH"
+                cityRetryButton.visibility = View.VISIBLE
+                status.text = "COUNTRY SEARCH TIMED OUT · RETRY"
+            }
+        }
+        countryTimeout = timeout
+        mainHandler.postDelayed(timeout, CITY_LOOKUP_TIMEOUT_MS)
         radioWorker.execute {
             try {
                 val found = RadioBrowser.countries()
                 require(found.isNotEmpty()) { "No countries are available from the radio directory." }
-                runOnUiThread {
-                    if (!isRadioMode) return@runOnUiThread
+                mainHandler.post {
+                    mainHandler.removeCallbacks(timeout)
+                    if (countryTimeout === timeout) countryTimeout = null
+                    if (requestId != countryRequestGeneration || !isRadioMode) return@post
                     countries = found
                     countrySpinner.adapter = spinnerAdapter(
                         listOf("Choose country") + found.map {
@@ -714,13 +1173,21 @@ class MainActivity : Activity() {
                     )
                     countrySpinner.isEnabled = true
                     citySpinner.isEnabled = false
+                    radioRetryAction = null
+                    cityRetryButton.visibility = View.GONE
                     status.text = "CHOOSE A COUNTRY"
                 }
             } catch (error: Exception) {
-                runOnUiThread {
-                    if (isRadioMode) {
-                        countrySpinner.isEnabled = true
-                        status.text = error.message ?: "RADIO DIRECTORY UNAVAILABLE"
+                mainHandler.post {
+                    mainHandler.removeCallbacks(timeout)
+                    if (countryTimeout === timeout) countryTimeout = null
+                    if (requestId == countryRequestGeneration && isRadioMode) {
+                        countryRequestGeneration++
+                        countrySpinner.adapter = spinnerAdapter(listOf("Country search failed"))
+                        countrySpinner.isEnabled = false
+                        cityRetryButton.text = "RETRY COUNTRY SEARCH"
+                        cityRetryButton.visibility = View.VISIBLE
+                        status.text = error.message ?: "RADIO DIRECTORY UNAVAILABLE · RETRY"
                     }
                 }
             }
@@ -728,60 +1195,117 @@ class MainActivity : Activity() {
     }
 
     private fun loadCities(country: String) {
+        val requestId = ++cityRequestGeneration
+        cityTimeout?.let { mainHandler.removeCallbacks(it) }
+        radioRetryAction = { loadCities(country) }
+        cityRetryButton.text = "RETRY CITY SEARCH"
         countrySpinner.isEnabled = false
         citySpinner.isEnabled = false
         citySpinner.adapter = spinnerAdapter(listOf("Loading cities..."))
+        cityRetryButton.visibility = View.GONE
         status.text = "LOADING CITIES"
+        val timeout = Runnable {
+            if (requestId == cityRequestGeneration && isRadioMode && selectedCountry == country) {
+                cityTimeout = null
+                cityRequestGeneration++
+                countrySpinner.isEnabled = true
+                citySpinner.adapter = spinnerAdapter(listOf("City search timed out"))
+                citySpinner.isEnabled = false
+                cityRetryButton.visibility = View.VISIBLE
+                status.text = "CITY SEARCH TIMED OUT · RETRY"
+            }
+        }
+        cityTimeout = timeout
+        mainHandler.postDelayed(timeout, CITY_LOOKUP_TIMEOUT_MS)
         radioWorker.execute {
+            var found: List<String>? = null
+            var failure: Exception? = null
             try {
-                val found = RadioBrowser.cities(country)
-                require(found.isNotEmpty()) { "No cities with stations were found for $country." }
-                runOnUiThread {
-                    if (!isRadioMode || selectedCountry != country) return@runOnUiThread
-                    cities = found
-                    citySpinner.adapter = spinnerAdapter(listOf("Choose city") + found)
-                    citySpinner.isEnabled = true
-                    countrySpinner.isEnabled = true
-                    status.text = "CHOOSE A CITY"
-                }
+                found = RadioBrowser.cities(country)
             } catch (error: Exception) {
-                runOnUiThread {
-                    if (selectedCountry == country) {
-                        countrySpinner.isEnabled = true
-                        status.text = error.message ?: "COULD NOT LOAD CITIES"
-                    }
+                failure = error
+            }
+            mainHandler.post {
+                mainHandler.removeCallbacks(timeout)
+                if (cityTimeout === timeout) cityTimeout = null
+                if (requestId != cityRequestGeneration || !isRadioMode || selectedCountry != country) {
+                    return@post
+                }
+                countrySpinner.isEnabled = true
+                cities = found.orEmpty()
+                if (failure != null) {
+                    citySpinner.adapter = spinnerAdapter(listOf("City search failed"))
+                    citySpinner.isEnabled = false
+                    cityRetryButton.visibility = View.VISIBLE
+                    status.text = failure?.message ?: "COULD NOT LOAD CITIES"
+                } else if (cities.isEmpty()) {
+                    citySpinner.adapter = spinnerAdapter(listOf("No cities found"))
+                    citySpinner.isEnabled = false
+                    cityRetryButton.visibility = View.VISIBLE
+                    status.text = "NO CITIES FOUND · RETRY OR CHOOSE ANOTHER COUNTRY"
+                } else {
+                    citySpinner.adapter = spinnerAdapter(listOf("Choose city") + cities)
+                    citySpinner.isEnabled = true
+                    radioRetryAction = null
+                    status.text = "CHOOSE A CITY"
                 }
             }
         }
     }
 
     private fun loadStations(country: String, city: String) {
+        val requestId = ++stationRequestGeneration
+        stationTimeout?.let { mainHandler.removeCallbacks(it) }
+        radioRetryAction = { loadStations(country, city) }
+        cityRetryButton.text = "RETRY STATION SEARCH"
+        cityRetryButton.visibility = View.GONE
         countrySpinner.isEnabled = false
         citySpinner.isEnabled = false
         status.text = "SEARCHING STATIONS"
+        val timeout = Runnable {
+            if (requestId == stationRequestGeneration && isRadioMode
+                && selectedCountry == country && selectedCity == city) {
+                stationTimeout = null
+                stationRequestGeneration++
+                countrySpinner.isEnabled = true
+                citySpinner.isEnabled = true
+                cityRetryButton.visibility = View.VISIBLE
+                status.text = "STATION SEARCH TIMED OUT · RETRY"
+            }
+        }
+        stationTimeout = timeout
+        mainHandler.postDelayed(timeout, CITY_LOOKUP_TIMEOUT_MS)
         radioWorker.execute {
+            var found: List<RadioStation>? = null
+            var failure: Exception? = null
             try {
-                val found = RadioBrowser.stations(country, city)
-                require(found.isNotEmpty()) { "No playable stations were found for $city." }
-                runOnUiThread {
-                    if (!isRadioMode || selectedCountry != country || selectedCity != city) {
-                        return@runOnUiThread
-                    }
-                    stations = found
+                found = RadioBrowser.stations(country, city)
+            } catch (error: Exception) {
+                failure = error
+            }
+            mainHandler.post {
+                mainHandler.removeCallbacks(timeout)
+                if (stationTimeout === timeout) stationTimeout = null
+                if (requestId != stationRequestGeneration || !isRadioMode
+                    || selectedCountry != country || selectedCity != city) {
+                    return@post
+                }
+                countrySpinner.isEnabled = true
+                citySpinner.isEnabled = true
+                stations = found.orEmpty()
+                if (failure != null || stations.isEmpty()) {
+                    radioRetryAction = { loadStations(country, city) }
+                    cityRetryButton.text = "RETRY STATION SEARCH"
+                    cityRetryButton.visibility = View.VISIBLE
+                    status.text = failure?.message ?: "NO PLAYABLE STATIONS FOUND FOR $city"
+                    refreshRadioList()
+                } else {
                     currentRadioIndex = -1
                     refreshRadioList()
-                    countrySpinner.isEnabled = true
-                    citySpinner.isEnabled = true
-                    status.text = "${found.size} STATIONS · USE SKIP TO TUNE"
+                    radioRetryAction = null
+                    cityRetryButton.visibility = View.GONE
+                    status.text = "${stations.size} STATIONS · USE SKIP TO TUNE"
                     metadata.text = "$city, $country"
-                }
-            } catch (error: Exception) {
-                runOnUiThread {
-                    if (selectedCountry == country && selectedCity == city) {
-                        countrySpinner.isEnabled = true
-                        citySpinner.isEnabled = true
-                        status.text = error.message ?: "STATION SEARCH FAILED"
-                    }
                 }
             }
         }
@@ -835,9 +1359,12 @@ class MainActivity : Activity() {
 
     private fun importUris(uris: List<Uri>) {
         mainHandler.removeCallbacks(progressUpdater)
+        releaseEqualizer()
+        spectrumMeter.setActive(false)
         player?.release()
         player = null
         playerPrepared = false
+        currentDurationMs = 0
         playingRadio = false
         currentIndex = -1
         loadButton.isEnabled = false
@@ -890,6 +1417,8 @@ class MainActivity : Activity() {
                     player = null
                     items.clear()
                     items += audioItems
+                    shuffleQueue.clear()
+                    if (shuffleEnabled) shuffleQueue += items.indices.shuffled()
                     refreshLocalList()
                     currentIndex = -1
                     playButton.text = "▶"
@@ -915,6 +1444,7 @@ class MainActivity : Activity() {
         var title = fallbackTitle
         var artist = ""
         var album = ""
+        var bitrate = ""
         try {
             retriever.setDataSource(file.absolutePath)
             title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
@@ -923,12 +1453,16 @@ class MainActivity : Activity() {
                 ?.takeIf(String::isNotBlank) ?: ""
             album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.takeIf(String::isNotBlank) ?: ""
+            bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                ?.toIntOrNull()
+                ?.takeIf { it > 0 }
+                ?.let { "${it / 1000} kbps" } ?: ""
         } catch (error: RuntimeException) {
             Log.w(TAG, "Could not read embedded tags from ${file.name}", error)
         } finally {
             retriever.release()
         }
-        return AudioItem(file, title, artist, album)
+        return AudioItem(file, title, artist, album, bitrate)
     }
 
     private fun queryDisplayName(uri: Uri): String {
@@ -946,10 +1480,11 @@ class MainActivity : Activity() {
 
     private fun startPlayback(index: Int) {
         if (index !in items.indices) return
+        shuffleQueue.remove(index)
         val item = items[index]
         currentIndex = index
         playingRadio = false
-        startMedia(item.file.absolutePath, index, item.title, item.detail, false)
+        startMedia(item.file.absolutePath, index, item.title, item.detail, item.format, false)
     }
 
     private fun playRadioStation(index: Int) {
@@ -960,7 +1495,14 @@ class MainActivity : Activity() {
             .filter(String::isNotBlank)
             .joinToString("  ·  ")
         playingRadio = true
-        startMedia(station.streamUrl, index, station.name, detail, true)
+        startMedia(
+            station.streamUrl,
+            index,
+            station.name,
+            detail,
+            "LIVE INTERNET STREAM  ·  ${station.country}",
+            true
+        )
     }
 
     private fun startMedia(
@@ -968,12 +1510,15 @@ class MainActivity : Activity() {
         index: Int,
         title: String,
         detail: String,
+        format: String,
         isRadio: Boolean
     ) {
         mainHandler.removeCallbacks(progressUpdater)
+        releaseEqualizer()
         player?.release()
         playerPrepared = false
         playingRadio = isRadio
+        currentDurationMs = 0
         if (!isRadio) currentIndex = index
         playButton.text = "Ⅱ"
         display.text = if (isRadio) "INTERNET RADIO\nCONNECTING..." else {
@@ -983,10 +1528,19 @@ class MainActivity : Activity() {
             "NOW PLAYING  ·  LOCAL FILES"
         }
         metadata.text = listOf(title, detail).filter(String::isNotBlank).joinToString("\n")
+        trackTitle.text = title
+        trackDetail.text = detail.ifBlank { if (isRadio) "Internet radio" else "Local audio" }
+        trackFormat.text = format
+        elapsedLabel.text = "00:00"
+        durationLabel.text = if (isRadio) "LIVE" else "00:00"
+        trackProgress.progress = 0
+        trackProgress.isEnabled = false
+        spectrumMeter.setActive(false)
         status.text = if (isRadio) "CONNECTING TO STATION" else "LOADING"
 
         val newPlayer = MediaPlayer()
         player = newPlayer
+        newPlayer.setVolume(volumeLevel, volumeLevel)
         newPlayer.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -995,20 +1549,37 @@ class MainActivity : Activity() {
         )
         newPlayer.setOnPreparedListener { readyPlayer ->
             playerPrepared = true
+            currentDurationMs = if (isRadio) 0 else readyPlayer.duration.coerceAtLeast(0)
+            durationLabel.text = if (isRadio) "LIVE" else formatTime(currentDurationMs / 1000)
+            trackProgress.isEnabled = !isRadio && currentDurationMs > 0
+            val eqAvailable = configureEqualizer()
             readyPlayer.start()
-            status.text = if (isRadio) "ON AIR" else "PLAYING"
-            display.text = if (isRadio) "INTERNET RADIO\nON AIR" else {
-                displayText(0, readyPlayer.duration)
+            status.text = when {
+                !eqAvailable -> "PLAYING · EQ UNAVAILABLE"
+                isRadio -> "ON AIR"
+                else -> "PLAYING"
             }
-            mainHandler.post(progressUpdater)
+            spectrumMeter.setActive(true)
+            display.text = if (isRadio) "INTERNET RADIO\nON AIR" else {
+                displayText(0, currentDurationMs)
+            }
+            if (!isRadio) mainHandler.post(progressUpdater)
         }
         newPlayer.setOnCompletionListener {
             if (isRadio) {
                 skipRadio(1)
-            } else if (currentIndex + 1 < items.size) {
+            } else if (shuffleEnabled && shuffleQueue.isNotEmpty()) {
+                startPlayback(shuffleQueue.removeAt(0))
+            } else if (!shuffleEnabled && currentIndex + 1 < items.size) {
                 startPlayback(currentIndex + 1)
             } else if (repeatAll && items.isNotEmpty()) {
-                startPlayback(0)
+                if (shuffleEnabled) {
+                    shuffleQueue.clear()
+                    shuffleQueue += items.indices.filter { it != currentIndex }.shuffled()
+                    startPlayback(if (shuffleQueue.isEmpty()) currentIndex else shuffleQueue.removeAt(0))
+                } else {
+                    startPlayback(0)
+                }
             } else {
                 stopPlayback()
                 status.text = "DISC FINISHED"
@@ -1016,6 +1587,8 @@ class MainActivity : Activity() {
         }
         newPlayer.setOnErrorListener { _, _, _ ->
             playerPrepared = false
+            releaseEqualizer()
+            spectrumMeter.setActive(false)
             newPlayer.release()
             player = null
             status.text = if (isRadio) "STREAM FAILED · TRY NEXT" else "UNSUPPORTED OR DAMAGED AUDIO"
@@ -1026,6 +1599,8 @@ class MainActivity : Activity() {
             newPlayer.setDataSource(source)
             newPlayer.prepareAsync()
         } catch (error: Exception) {
+            releaseEqualizer()
+            spectrumMeter.setActive(false)
             newPlayer.release()
             player = null
             playerPrepared = false
@@ -1039,6 +1614,7 @@ class MainActivity : Activity() {
         if (activePlayer?.isPlaying == true) {
             activePlayer.pause()
             playButton.text = "▶"
+            spectrumMeter.setActive(false)
             status.text = "PAUSED"
             mainHandler.removeCallbacks(progressUpdater)
         } else if (activePlayer != null && !playerPrepared) {
@@ -1046,8 +1622,9 @@ class MainActivity : Activity() {
         } else if (activePlayer != null && playerPrepared) {
             activePlayer.start()
             playButton.text = "Ⅱ"
+            spectrumMeter.setActive(true)
             status.text = if (playingRadio) "ON AIR" else "PLAYING"
-            mainHandler.post(progressUpdater)
+            if (!playingRadio) mainHandler.post(progressUpdater)
         } else if (isRadioMode) {
             if (currentRadioIndex >= 0) playRadioStation(currentRadioIndex)
             else status.text = "CHOOSE A CITY, THEN SKIP TO A STATION"
@@ -1058,12 +1635,23 @@ class MainActivity : Activity() {
 
     private fun stopPlayback() {
         mainHandler.removeCallbacks(progressUpdater)
+        releaseEqualizer()
         player?.release()
         player = null
         playerPrepared = false
         playingRadio = false
         currentIndex = -1
+        currentDurationMs = 0
         playButton.text = "▶"
+        spectrumMeter.setActive(false)
+        trackProgress.progress = 0
+        trackProgress.isEnabled = false
+        elapsedLabel.text = "00:00"
+        durationLabel.text = "00:00"
+        trackTitle.text = "Nothing playing"
+        trackDetail.text = selectedCity?.let { "$it, ${selectedCountry.orEmpty()}" }
+            ?: "Select a track or station"
+        trackFormat.text = "DIGITAL AUDIO"
         display.text = if (isRadioMode) "INTERNET RADIO\nREADY" else "TRACK --\n00:00  /  00:00"
         displayCaption.text = if (isRadioMode) "NOW PLAYING  ·  RADIO" else "NOW PLAYING  ·  DISC"
         if (::metadata.isInitialized) {
@@ -1096,7 +1684,12 @@ class MainActivity : Activity() {
             return
         }
         if (items.isEmpty()) return
-        startPlayback(if (currentIndex < 0 || currentIndex == items.lastIndex) 0 else currentIndex + 1)
+        val next = if (shuffleEnabled) {
+            nextShuffledIndex(items.size, currentIndex)
+        } else {
+            if (currentIndex < 0 || currentIndex == items.lastIndex) 0 else currentIndex + 1
+        }
+        startPlayback(next)
     }
 
     private fun skipRadio(direction: Int) {
@@ -1104,12 +1697,30 @@ class MainActivity : Activity() {
             status.text = "CHOOSE A COUNTRY AND CITY FIRST"
             return
         }
-        val next = if (currentRadioIndex < 0) {
+        val next = if (shuffleEnabled && direction > 0 && stations.size > 1) {
+            randomOtherIndex(stations.size, currentRadioIndex)
+        } else if (currentRadioIndex < 0) {
             if (direction < 0) stations.lastIndex else 0
         } else {
             (currentRadioIndex + direction + stations.size) % stations.size
         }
         playRadioStation(next)
+    }
+
+    private fun nextShuffledIndex(count: Int, current: Int): Int {
+        if (count <= 1) return current.coerceAtLeast(0)
+        if (shuffleQueue.none { it in 0 until count }) {
+            shuffleQueue.clear()
+            shuffleQueue += (0 until count).filter { it != current }.shuffled()
+        }
+        return shuffleQueue.removeAt(0)
+    }
+
+    private fun randomOtherIndex(count: Int, current: Int): Int {
+        if (count <= 1) return current.coerceAtLeast(0)
+        if (current !in 0 until count) return Random.nextInt(count)
+        val candidate = Random.nextInt(count - 1)
+        return if (candidate >= current) candidate + 1 else candidate
     }
 
     private fun displayText(positionMs: Int, durationMs: Int): String {
@@ -1129,6 +1740,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_OPEN_AUDIO = 4
+        private const val CITY_LOOKUP_TIMEOUT_MS = 18_000L
         private const val TAG = "NovaCDPlayer"
 
         init {

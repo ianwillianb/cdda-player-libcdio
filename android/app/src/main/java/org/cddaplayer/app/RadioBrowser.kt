@@ -6,6 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import android.os.SystemClock
 
 internal data class RadioCountry(val name: String, val stationCount: Int)
 
@@ -33,18 +34,10 @@ internal object RadioBrowser {
             .toList()
 
     fun cities(country: String): List<String> {
-        val directoryCities = try {
-            get("cities?country=${encode(country)}&hidebroken=true&order=stationcount&reverse=true")
-                .map { it.optString("name").trim() }
-        } catch (_: IOException) {
-            emptyList()
-        }
-        if (directoryCities.isNotEmpty()) return normalizeCities(directoryCities)
-
         return normalizeCities(
             get(
                 "stations/search?country=${encode(country)}&hidebroken=true" +
-                    "&order=clickcount&reverse=true&limit=10000"
+                    "&order=clickcount&reverse=true&limit=2500"
             ).map { it.optString("city").trim() }
         )
     }
@@ -78,12 +71,15 @@ internal object RadioBrowser {
 
     private fun get(path: String): List<org.json.JSONObject> {
         var lastError: IOException? = null
+        val deadline = SystemClock.elapsedRealtime() + 15_000L
         for (host in apiHosts) {
+            val remainingMs = deadline - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0) break
             val connection = URL("https://$host.api.radio-browser.info/json/$path")
                 .openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
-            connection.connectTimeout = 8_000
-            connection.readTimeout = 12_000
+            connection.connectTimeout = minOf(3_000L, remainingMs).toInt()
+            connection.readTimeout = minOf(5_000L, remainingMs).toInt()
             connection.setRequestProperty("User-Agent", "NovaCDPlayer/1.0")
             try {
                 val status = connection.responseCode
@@ -99,7 +95,7 @@ internal object RadioBrowser {
                 connection.disconnect()
             }
         }
-        throw IOException("The radio directory is unavailable. Check your connection.", lastError)
+        throw IOException("Radio directory timed out or is unavailable. Check your connection.", lastError)
     }
 
     private fun encode(value: String): String =
