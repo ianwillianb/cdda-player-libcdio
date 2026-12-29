@@ -113,17 +113,17 @@
   },
   {
     "id": "graphite",
-    "name": "Graphite Mono",
-    "panelTop": "#7a8187",
-    "panelBottom": "#30373f",
-    "lcdTop": "#090b0d",
-    "lcdBottom": "#020304",
-    "lcdText": "#94ff8b",
-    "buttonTop": "#aeb4b9",
-    "buttonBottom": "#646c72",
-    "text": "#101519",
-    "accent": "#6bd25e",
-    "border": "#515a61"
+    "name": "Graphite Gold",
+    "panelTop": "#353535",
+    "panelBottom": "#1b1c1c",
+    "lcdTop": "#20170e",
+    "lcdBottom": "#110d08",
+    "lcdText": "#ffd28e",
+    "buttonTop": "#55534e",
+    "buttonBottom": "#292a29",
+    "text": "#ead9b7",
+    "accent": "#e3a64d",
+    "border": "#786342"
   },
   {
     "id": "ivory",
