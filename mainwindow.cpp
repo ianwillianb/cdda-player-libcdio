@@ -11,12 +11,14 @@
 #include <QCoreApplication>
 #include <QDial>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QIODevice>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -72,6 +74,48 @@ QPushButton *makeButton(const QString &text, const QString &name, QWidget *paren
     button->setObjectName(name);
     button->setCursor(Qt::PointingHandCursor);
     return button;
+}
+
+constexpr qint64 MaxPcmWriteChunkBytes = 32768; // Keep push writes small & backend-friendly
+constexpr qint64 MaxPcmStderrBytes = 4096;
+constexpr qint64 MaxPcmBufferBytes = 2 * 1024 * 1024;
+constexpr qint64 EofPlayedToleranceUSecs = 250000;
+constexpr qint64 EofIdleFallbackMs = 750;
+
+struct PcmRuntimeState
+{
+    int generation = 0;
+    bool processFinished = false;
+    bool inPump = false;
+    qsizetype pendingOffset = 0;
+    qint64 totalBytesWritten = 0;
+    qint64 lastProcessedUSecs = -1;
+    QElapsedTimer idleTimer;
+    QByteArray stderrTail;
+};
+
+QHash<const QObject *, PcmRuntimeState> &pcmStates()
+{
+    static QHash<const QObject *, PcmRuntimeState> states;
+    return states;
+}
+
+PcmRuntimeState &pcmStateFor(const QObject *owner)
+{
+    return pcmStates()[owner];
+}
+
+void appendCappedStderr(QByteArray &tail, const QByteArray &chunk)
+{
+    if (chunk.isEmpty())
+    {
+        return;
+    }
+    tail.append(chunk);
+    if (tail.size() > MaxPcmStderrBytes)
+    {
+        tail.remove(0, tail.size() - MaxPcmStderrBytes);
+    }
 }
 }
 
@@ -339,8 +383,8 @@ bool CdDisplay::advanceMarquee(int deltaMs)
     formatFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
 
     const bool overflows =
-        QFontMetrics(titleFont).horizontalAdvance(title_) > innerW
-        || QFontMetrics(detailFont).horizontalAdvance(detail_) > innerW
+        QFontMetrics(titleFont).horizontalAdvance(title_.toUpper()) > innerW
+        || QFontMetrics(detailFont).horizontalAdvance(detail_.toUpper()) > innerW
         || QFontMetrics(formatFont).horizontalAdvance(format_.toUpper()) > innerW;
     if (overflows && marqueeTimeMs_ > 1200.0)
     {
@@ -549,11 +593,11 @@ void CdDisplay::paintEvent(QPaintEvent *)
     // Center: Marquee-scrolling Title, Detail, Format.
     const int infoW = qMax(0, infoRight - infoLeft);
     drawMarqueeText(painter, QRect(infoLeft, row2Top + 2, infoW, 24),
-                    titleFont, lcd, title_, marqueeTimeMs_);
+                    titleFont, lcd, title_.toUpper(), marqueeTimeMs_);
     QColor detailColor = lcd;
     detailColor.setAlpha(205);
     drawMarqueeText(painter, QRect(infoLeft, row2Top + 27, infoW, 18),
-                    detailFont, detailColor, detail_, marqueeTimeMs_);
+                    detailFont, detailColor, detail_.toUpper(), marqueeTimeMs_);
     QColor formatColor = accent;
     formatColor.setAlpha(220);
     drawMarqueeText(painter, QRect(infoLeft, row2Top + 47, infoW, 14),
@@ -2289,6 +2333,14 @@ void MainWindow::startPcmPipeline(const QString &source, qint64 seekMs, bool isL
     }
 
     const QAudioFormat format = device.preferredFormat();
+    if (!format.isValid() || format.sampleRate() <= 0
+        || format.channelCount() <= 0 || format.bytesPerFrame() <= 0)
+    {
+        status_->setText("AUDIO OUTPUT FORMAT IS INVALID");
+        display_->setState("ERROR");
+        return;
+    }
+
     QString codec;
     QString rawFormat;
     switch (format.sampleFormat())
@@ -2316,6 +2368,12 @@ void MainWindow::startPcmPipeline(const QString &source, qint64 seekMs, bool isL
     }
 
     const int gen = ++pipelineGeneration_;
+    const qint64 frameBytes = format.bytesPerFrame();
+    const qint64 requestedBuffer = qBound<qint64>(
+        65536, frameBytes * format.sampleRate(), MaxPcmBufferBytes);
+    const int alignedBuffer = static_cast<int>(
+        qMax<qint64>(frameBytes, (requestedBuffer / frameBytes) * frameBytes));
+
     pcmFormat_ = format;
     pcmIsLive_ = isLive;
     pcmActive_ = true;
@@ -2325,19 +2383,55 @@ void MainWindow::startPcmPipeline(const QString &source, qint64 seekMs, bool isL
     lastDisplayedSecond_ = -1;
     spectrum_.reset();
 
+    PcmRuntimeState &st = pcmStateFor(this);
+    st = PcmRuntimeState{};
+    st.generation = gen;
+
     auto *sink = new QAudioSink(device, format, this);
-    sink->setBufferSize(qMax(16384, format.bytesPerFrame() * format.sampleRate() / 5)); // ~200ms
+    sink->setBufferSize(alignedBuffer); // ~1s frame-aligned buffer
     sink->setVolume(volumeDial_->value() / 100.0);
     pcmAudioSink_ = sink;
     pcmOutputDevice_ = sink->start();
+    if (!pcmOutputDevice_)
+    {
+        stopPcmPipeline();
+        status_->setText("COULD NOT START AUDIO OUTPUT");
+        display_->setState("ERROR");
+        playPause_->setText("▶");
+        return;
+    }
 
     auto *process = new QProcess(this);
     process->setProcessChannelMode(QProcess::SeparateChannels);
     pcmProcess_ = process;
+    pcmPending_.clear();
+
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, gen] {
+        if (gen == pipelineGeneration_)
+        {
+            pumpPcmAudio();
+        }
+    });
+
+    connect(process, &QProcess::readyReadStandardError, this, [this, process, gen] {
+        if (gen != pipelineGeneration_ || pcmProcess_ != process)
+        {
+            return;
+        }
+        appendCappedStderr(pcmStateFor(this).stderrTail, process->readAllStandardError());
+    });
 
     connect(sink, &QAudioSink::stateChanged, this, [this, sink, gen](QAudio::State state) {
         if (gen != pipelineGeneration_ || pcmAudioSink_ != sink)
         {
+            return;
+        }
+        if (sink->error() != QAudio::NoError && sink->error() != QAudio::UnderrunError)
+        {
+            status_->setText("AUDIO OUTPUT FAILED");
+            display_->setState("ERROR");
+            playPause_->setText("▶");
+            stopPcmPipeline();
             return;
         }
         if (state == QAudio::ActiveState && !pcmPaused_)
@@ -2346,56 +2440,42 @@ void MainWindow::startPcmPipeline(const QString &source, qint64 seekMs, bool isL
             status_->setText(activeState.toUpper());
             display_->setState(activeState);
         }
-        else if (sink->error() != QAudio::NoError)
+        else if ((state == QAudio::IdleState || sink->error() == QAudio::UnderrunError)
+                 && !pcmPaused_)
         {
-            status_->setText("AUDIO OUTPUT FAILED");
-            display_->setState("ERROR");
-            stopPcmPipeline();
+            pumpPcmAudio();
         }
     });
 
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, gen](int exitCode, QProcess::ExitStatus) {
-        const QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
-        printf("FFmpeg exited with code %d, error: %s\n", exitCode, qUtf8Printable(error));
+            [this, process, gen](int exitCode, QProcess::ExitStatus exitStatus) {
         if (gen != pipelineGeneration_ || pcmProcess_ != process)
         {
             process->deleteLater();
             return;
         }
-        // Drain any remaining buffered output before tearing down.
-        pumpPcmAudio();
-        const bool failed = exitCode != 0;
-        const bool wasLive = pcmIsLive_;
-        pcmProcess_ = nullptr;
-        process->deleteLater();
+        PcmRuntimeState &state = pcmStateFor(this);
+        appendCappedStderr(state.stderrTail, process->readAllStandardError());
+        const QString error = QString::fromUtf8(state.stderrTail).trimmed();
+
+        const bool failed = (exitCode != 0) || (exitStatus != QProcess::NormalExit);
         if (failed)
         {
+            const bool wasLive = pcmIsLive_;
             stopPcmPipeline();
-            status_->setText(error.isEmpty() ? (wasLive ? "RADIO STREAM FAILED" : "PLAYBACK FAILED") : error);
+            status_->setText(error.isEmpty()
+                                 ? (wasLive ? "RADIO STREAM FAILED" : "PLAYBACK FAILED")
+                                 : error);
             display_->setState("ERROR");
             playPause_->setText("▶");
             return;
         }
-        if (!pcmEofHandled_)
-        {
-            pcmEofHandled_ = true;
-            QTimer::singleShot(250, this, [this, gen, wasLive] {
-                if (gen != pipelineGeneration_)
-                {
-                    return;
-                }
-                stopPcmPipeline();
-                if (wasLive && sourceMode_ == SourceMode::Radio)
-                {
-                    skipRadio(1);
-                }
-                else if (!wasLive && sourceMode_ == SourceMode::Local)
-                {
-                    advanceLocalTrack();
-                }
-            });
-        }
+
+        // Keep pcmProcess_ alive so pumpPcmAudio() drains QProcess's chunked stdout
+        // in bounded, frame-aligned writes without copying the whole track into pcmPending_.
+        state.processFinished = true;
+        pcmEofHandled_ = false;
+        pumpPcmAudio();
     });
 
     connect(process, &QProcess::errorOccurred, this,
@@ -2447,17 +2527,21 @@ void MainWindow::stopPcmPipeline()
     pcmActive_ = false;
     pcmPaused_ = false;
     pcmEofHandled_ = false;
+    pcmPending_.clear();
+    pcmStates().remove(this);
     if (sink)
     {
+        sink->disconnect(this);
         sink->stop();
         sink->deleteLater();
     }
     if (process)
     {
+        process->disconnect(this);
         if (process->state() != QProcess::NotRunning)
         {
             process->kill();
-            process->waitForFinished();
+            process->waitForFinished(1000);
         }
         process->deleteLater();
     }
@@ -2465,38 +2549,244 @@ void MainWindow::stopPcmPipeline()
 
 void MainWindow::pumpPcmAudio()
 {
-    if (!pcmAudioSink_ || !pcmOutputDevice_ || !pcmProcess_ || pcmPaused_)
+    if (!pcmAudioSink_ || !pcmOutputDevice_ || pcmPaused_)
     {
         return;
     }
-    const qint64 freeBytes = pcmAudioSink_->bytesFree();
-    const qint64 availBytes = pcmProcess_->bytesAvailable();
-    if (freeBytes <= 0 || availBytes <= 0)
-    {
-        return;
-    }
-    const int frameBytes = qMax(1, pcmFormat_.bytesPerFrame());
-    const qint64 toRead = (qMin(freeBytes, availBytes) / frameBytes) * frameBytes;
-    if (toRead <= 0)
-    {
-        return;
-    }
-    const QByteArray chunk = pcmProcess_->read(toRead);
-    if (chunk.isEmpty())
-    {
-        return;
-    }
-    pcmOutputDevice_->write(chunk);
 
-    SpectrumAnalyzer::SampleFormat fmt = SpectrumAnalyzer::SampleFormat::Int16;
-    switch (pcmFormat_.sampleFormat())
+    PcmRuntimeState &st = pcmStateFor(this);
+    if (st.generation != pipelineGeneration_ || st.inPump)
     {
-    case QAudioFormat::UInt8: fmt = SpectrumAnalyzer::SampleFormat::UInt8; break;
-    case QAudioFormat::Int16: fmt = SpectrumAnalyzer::SampleFormat::Int16; break;
-    case QAudioFormat::Int32: fmt = SpectrumAnalyzer::SampleFormat::Int32; break;
-    case QAudioFormat::Float: fmt = SpectrumAnalyzer::SampleFormat::Float; break;
-    default: break;
+        return;
     }
-    spectrum_.pushPcm(chunk.constData(), chunk.size(),
-                      pcmFormat_.channelCount(), pcmFormat_.sampleRate(), fmt);
+    const int pumpGen = st.generation;
+    st.inPump = true;
+    struct PumpGuard
+    {
+        const QObject *owner;
+        int gen;
+        ~PumpGuard()
+        {
+            auto it = pcmStates().find(owner);
+            if (it != pcmStates().end() && it->generation == gen)
+            {
+                it->inPump = false;
+            }
+        }
+    } guard{this, pumpGen};
+
+    const int frameBytes = qMax(1, pcmFormat_.bytesPerFrame());
+    const int sampleRate = pcmFormat_.sampleRate();
+    const qint64 bytesPerSecond = static_cast<qint64>(frameBytes) * qMax(1, sampleRate);
+    const qint64 sinkBuffer = pcmAudioSink_->bufferSize();
+    const qint64 initialFree = pcmAudioSink_->bytesFree();
+
+    // Never write more than bytesFree() (and cap per-pump budget to sinkBuffer so
+    // backends that update bytesFree() asynchronously cannot be overrun in one call).
+    qint64 remainingBudget = sinkBuffer > 0 ? qMin(initialFree, sinkBuffer) : initialFree;
+
+    while (remainingBudget >= frameBytes)
+    {
+        const qint64 liveFree = pcmAudioSink_->bytesFree();
+        const qint64 allowedFree = qMin(remainingBudget, liveFree);
+        if (allowedFree < frameBytes)
+        {
+            break;
+        }
+
+        qsizetype pendingAvail = pcmPending_.size() - st.pendingOffset;
+        if (pendingAvail < frameBytes)
+        {
+            if (!pcmProcess_)
+            {
+                if (pendingAvail > 0)
+                {
+                    pcmPending_.clear();
+                    st.pendingOffset = 0;
+                }
+                break;
+            }
+
+            const qint64 procAvail = pcmProcess_->bytesAvailable();
+            if (pendingAvail + procAvail < frameBytes)
+            {
+                if (st.processFinished)
+                {
+                    // Discard any incomplete trailing partial frame (< 1 frame) on true EOF.
+                    pcmPending_.clear();
+                    st.pendingOffset = 0;
+                    pcmProcess_->disconnect(this);
+                    pcmProcess_->deleteLater();
+                    pcmProcess_ = nullptr;
+                }
+                break;
+            }
+
+            // Compact any tiny leftover bytes (< frameBytes) before appending.
+            if (st.pendingOffset > 0)
+            {
+                if (pendingAvail > 0)
+                {
+                    pcmPending_ = pcmPending_.mid(st.pendingOffset);
+                }
+                else
+                {
+                    pcmPending_.clear();
+                }
+                st.pendingOffset = 0;
+            }
+
+            const qint64 room = qMax<qint64>(0, MaxPcmWriteChunkBytes - pendingAvail);
+            const qint64 maxFetch = qMin(qMin(allowedFree, room), procAvail);
+            const qint64 toRead = ((pendingAvail + maxFetch) / frameBytes) * frameBytes - pendingAvail;
+            if (toRead <= 0)
+            {
+                break;
+            }
+
+            const QByteArray chunk = pcmProcess_->read(toRead);
+            if (chunk.isEmpty())
+            {
+                break;
+            }
+            pcmPending_.append(chunk);
+            pendingAvail = pcmPending_.size() - st.pendingOffset;
+            if (pendingAvail < frameBytes)
+            {
+                break;
+            }
+        }
+
+        const qint64 writeLimit = qMin(qMin<qint64>(allowedFree, pendingAvail), MaxPcmWriteChunkBytes);
+        const qint64 alignedSize = (writeLimit / frameBytes) * frameBytes;
+        if (alignedSize <= 0)
+        {
+            break;
+        }
+
+        const char *dataPtr = pcmPending_.constData() + st.pendingOffset;
+        const qint64 written = pcmOutputDevice_->write(dataPtr, alignedSize);
+        if (written <= 0)
+        {
+            break;
+        }
+
+        const qint64 specBytes = (written / frameBytes) * frameBytes;
+        if (specBytes > 0)
+        {
+            SpectrumAnalyzer::SampleFormat fmt = SpectrumAnalyzer::SampleFormat::Int16;
+            switch (pcmFormat_.sampleFormat())
+            {
+            case QAudioFormat::UInt8: fmt = SpectrumAnalyzer::SampleFormat::UInt8; break;
+            case QAudioFormat::Int16: fmt = SpectrumAnalyzer::SampleFormat::Int16; break;
+            case QAudioFormat::Int32: fmt = SpectrumAnalyzer::SampleFormat::Int32; break;
+            case QAudioFormat::Float: fmt = SpectrumAnalyzer::SampleFormat::Float; break;
+            default: break;
+            }
+            spectrum_.pushPcm(dataPtr, static_cast<int>(specBytes),
+                              pcmFormat_.channelCount(), sampleRate, fmt);
+        }
+
+        st.pendingOffset += written;
+        st.totalBytesWritten += written;
+        remainingBudget -= written;
+
+        if (st.pendingOffset >= pcmPending_.size())
+        {
+            pcmPending_.clear();
+            st.pendingOffset = 0;
+        }
+
+        if (pcmProcess_ && st.processFinished
+            && pcmProcess_->bytesAvailable() == 0 && pcmPending_.isEmpty())
+        {
+            pcmProcess_->disconnect(this);
+            pcmProcess_->deleteLater();
+            pcmProcess_ = nullptr;
+        }
+    }
+
+    // Release FFmpeg once finished if nothing remains buffered (even if sink was full above).
+    if (pcmProcess_ && st.processFinished
+        && pcmProcess_->bytesAvailable() == 0 && pcmPending_.isEmpty())
+    {
+        pcmProcess_->disconnect(this);
+        pcmProcess_->deleteLater();
+        pcmProcess_ = nullptr;
+    }
+
+    // Only check for EOF once FFmpeg has exited cleanly AND every buffered byte was written.
+    if (!pcmProcess_ && st.processFinished && pcmPending_.isEmpty() && !pcmEofHandled_)
+    {
+        if (st.totalBytesWritten <= 0 && !pcmIsLive_)
+        {
+            pcmEofHandled_ = true;
+            stopPcmPipeline();
+            status_->setText("NO AUDIO DATA DECODED");
+            display_->setState("ERROR");
+            playPause_->setText("▶");
+            return;
+        }
+
+        const qint64 playedUSecs = pcmAudioSink_->processedUSecs();
+        const qint64 totalWrittenUSecs = bytesPerSecond > 0
+            ? (static_cast<qint64>(st.totalBytesWritten / bytesPerSecond) * 1000000LL
+               + (st.totalBytesWritten % bytesPerSecond) * 1000000LL / bytesPerSecond)
+            : 0;
+        const bool sinkIdle = pcmAudioSink_->state() == QAudio::IdleState;
+        const bool bufferEmpty = sinkBuffer <= 0
+                              || (pcmAudioSink_->bytesFree() + frameBytes) >= sinkBuffer;
+        const bool audioPlayedOut = totalWrittenUSecs <= 0
+                                 || (playedUSecs + EofPlayedToleranceUSecs) >= totalWrittenUSecs;
+
+        bool readyToAdvance = false;
+        if (sinkIdle && bufferEmpty)
+        {
+            if (audioPlayedOut)
+            {
+                readyToAdvance = true;
+            }
+            else if (playedUSecs != st.lastProcessedUSecs || !st.idleTimer.isValid())
+            {
+                st.lastProcessedUSecs = playedUSecs;
+                st.idleTimer.start();
+            }
+            else if (st.idleTimer.elapsed() >= EofIdleFallbackMs)
+            {
+                readyToAdvance = true;
+            }
+        }
+        else
+        {
+            st.lastProcessedUSecs = playedUSecs;
+            st.idleTimer.invalidate();
+        }
+
+        if (readyToAdvance)
+        {
+            pcmEofHandled_ = true;
+            const bool wasLive = pcmIsLive_;
+            const int gen = pipelineGeneration_;
+            QTimer::singleShot(150, this, [this, gen, wasLive] {
+                if (gen != pipelineGeneration_)
+                {
+                    return;
+                }
+                if (pcmAudioSink_ && (pcmPaused_ || pcmAudioSink_->state() != QAudio::IdleState))
+                {
+                    pcmEofHandled_ = false;
+                    return;
+                }
+                stopPcmPipeline();
+                if (wasLive && sourceMode_ == SourceMode::Radio)
+                {
+                    skipRadio(1);
+                }
+                else if (!wasLive && sourceMode_ == SourceMode::Local)
+                {
+                    advanceLocalTrack();
+                }
+            });
+        }
+    }
 }

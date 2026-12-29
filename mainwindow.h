@@ -194,4 +194,5 @@ private:
     int radioRequestGeneration_ = 0;
     int cityLookupGeneration_ = 0;
     std::function<void()> radioRetryAction_;
+    QByteArray pcmPending_;
 };
