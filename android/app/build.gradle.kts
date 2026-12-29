@@ -8,6 +8,12 @@ android {
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir("../../assets")
+        }
+    }
+
     defaultConfig {
         applicationId = "org.cddaplayer.app"
         minSdk = 26

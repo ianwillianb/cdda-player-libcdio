@@ -4,8 +4,9 @@ project(cdda_player LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Network)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CDIO REQUIRED IMPORTED_TARGET libcdio)
 pkg_check_modules(AO REQUIRED IMPORTED_TARGET ao)
@@ -16,10 +17,14 @@ add_executable(cdda-player
     mainwindow.h
     playerthread.cpp
     playerthread.h
+    resources.qrc
+    android/app/src/main/cpp/AudioImport.cpp
 )
 
 target_link_libraries(cdda-player PRIVATE
     Qt6::Widgets
+    Qt6::Multimedia
+    Qt6::Network
     PkgConfig::CDIO
     PkgConfig::AO
 )
