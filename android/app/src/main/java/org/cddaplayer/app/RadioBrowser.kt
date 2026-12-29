@@ -18,7 +18,7 @@ internal data class RadioStation(
 )
 
 internal object RadioBrowser {
-    private const val API = "https://de1.api.radio-browser.info/json"
+    private val apiHosts = listOf("de1", "nl1", "at1")
 
     fun countries(): List<RadioCountry> =
         get("countries?hidebroken=true&order=stationcount&reverse=true")
@@ -32,12 +32,28 @@ internal object RadioBrowser {
             .filter { it.name.isNotBlank() && it.stationCount > 0 }
             .toList()
 
-    fun cities(country: String): List<String> =
-        get("cities?country=${encode(country)}&hidebroken=true&order=stationcount&reverse=true")
-            .asSequence()
-            .map { it.optString("name") }
+    fun cities(country: String): List<String> {
+        val directoryCities = try {
+            get("cities?country=${encode(country)}&hidebroken=true&order=stationcount&reverse=true")
+                .map { it.optString("name").trim() }
+        } catch (_: IOException) {
+            emptyList()
+        }
+        if (directoryCities.isNotEmpty()) return normalizeCities(directoryCities)
+
+        return normalizeCities(
+            get(
+                "stations/search?country=${encode(country)}&hidebroken=true" +
+                    "&order=clickcount&reverse=true&limit=10000"
+            ).map { it.optString("city").trim() }
+        )
+    }
+
+    private fun normalizeCities(values: List<String>): List<String> =
+        values.asSequence()
             .filter(String::isNotBlank)
-            .distinct()
+            .distinctBy { it.lowercase() }
+            .sortedWith(String.CASE_INSENSITIVE_ORDER)
             .toList()
 
     fun stations(country: String, city: String): List<RadioStation> =
@@ -61,22 +77,29 @@ internal object RadioBrowser {
             .toList()
 
     private fun get(path: String): List<org.json.JSONObject> {
-        val connection = URL("$API/$path").openConnection() as HttpURLConnection
-        connection.requestMethod = "GET"
-        connection.connectTimeout = 12_000
-        connection.readTimeout = 15_000
-        connection.setRequestProperty("User-Agent", "NovaCDPlayer/1.0")
-        return try {
-            val status = connection.responseCode
-            if (status !in 200..299) {
-                throw IOException("Radio directory returned HTTP $status.")
+        var lastError: IOException? = null
+        for (host in apiHosts) {
+            val connection = URL("https://$host.api.radio-browser.info/json/$path")
+                .openConnection() as HttpURLConnection
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 12_000
+            connection.setRequestProperty("User-Agent", "NovaCDPlayer/1.0")
+            try {
+                val status = connection.responseCode
+                if (status !in 200..299) {
+                    throw IOException("Radio directory returned HTTP $status.")
+                }
+                val response = connection.inputStream.bufferedReader().use { it.readText() }
+                val array = JSONArray(response)
+                return (0 until array.length()).map { array.getJSONObject(it) }
+            } catch (error: IOException) {
+                lastError = error
+            } finally {
+                connection.disconnect()
             }
-            val response = connection.inputStream.bufferedReader().use { it.readText() }
-            val array = JSONArray(response)
-            (0 until array.length()).map { array.getJSONObject(it) }
-        } finally {
-            connection.disconnect()
         }
+        throw IOException("The radio directory is unavailable. Check your connection.", lastError)
     }
 
     private fun encode(value: String): String =
