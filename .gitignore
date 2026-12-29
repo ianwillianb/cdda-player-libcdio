@@ -1,4 +1,8 @@
 .settings
 .project
 /Debug/
+/build/
 .cproject
+/android/.gradle/
+/android/local.properties
+/android/app/build/
