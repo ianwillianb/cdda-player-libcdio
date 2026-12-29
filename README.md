@@ -1,17 +1,18 @@
 # NOVA CD Player
 
-A Qt 6 Linux desktop CD player with a vintage component-player front panel,
-plus an Android NDK app. Android uses the device media decoders for WAV, MP3,
-and FLAC files; CUE/BIN imports convert CDDA tracks to WAV, and ISO imports
-extract supported audio files from ISO9660 data discs. An ISO is not a raw
-CDDA image; use a CUE/BIN pair for audio CD images.
+A Qt 6 Linux desktop CD player with an original late-90s/early-2000s hi-fi
+front panel, plus an Android NDK app. Both versions offer ten selectable
+themes, WAV/MP3/FLAC playback, CUE/BIN CDDA imports, ISO9660 audio extraction,
+track metadata, and Internet Radio browsing by country and city. The Linux
+version also retains physical CD playback. An ISO is not a raw CDDA image; use
+a CUE/BIN pair for audio CD images.
 
 ## Build
 
 On Debian or Ubuntu, install the development dependencies:
 
 ```sh
-sudo apt install build-essential cmake pkg-config qt6-base-dev libcdio-dev libao-dev
+sudo apt install build-essential cmake pkg-config qt6-base-dev qt6-multimedia-dev libcdio-dev libao-dev
 ```
 
 Then configure and build:
@@ -21,8 +22,10 @@ cmake -S . -B build
 cmake --build build
 ```
 
-Run `./build/cdda-player` with an audio CD in the drive. The desktop app
-provides play/pause, stop, previous/next track, and repeat-all controls.
+Run `./build/cdda-player` with an audio CD in the drive. Use the source button
+to switch between physical CD, local files/images, and Internet Radio.
+Radio Browser provides the station directory without requiring a user-owned
+database or API key. Theme selection is saved between launches.
 
 ## Build Android APK
 
@@ -38,9 +41,8 @@ The APK is written to
 debug key for sideload testing, not Play Store publication. In the app, choose
 WAV/MP3/FLAC files, an ISO image containing audio files, or select a CUE sheet
 and its referenced BIN file together. Embedded title, artist, and album tags
-are shown when available. The Internet Radio view uses Radio Browser to choose
-a country and city; previous/next skip through stations returned for that city.
-Android system-bar insets keep the controls above the status and navigation bars.
+are shown when available. Android system-bar insets keep controls above the
+status and navigation bars.
 
 ## GitHub releases
 

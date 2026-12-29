@@ -2,6 +2,7 @@ package org.cddaplayer.app
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -16,6 +17,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Gravity
+import android.view.Menu
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -24,6 +26,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.Spinner
 import android.widget.TextView
 import java.io.File
@@ -44,6 +47,7 @@ class MainActivity : Activity() {
     private val radioWorker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val items = mutableListOf<AudioItem>()
+    private val themedButtons = mutableListOf<Button>()
     private var countries = emptyList<RadioCountry>()
     private var cities = emptyList<String>()
     private var stations = emptyList<RadioStation>()
@@ -52,6 +56,9 @@ class MainActivity : Activity() {
     private var currentRadioIndex = -1
     private var isRadioMode = false
     private var playingRadio = false
+    private lateinit var themes: List<PlayerTheme>
+    private lateinit var currentTheme: PlayerTheme
+    private lateinit var preferences: SharedPreferences
     private var player: MediaPlayer? = null
     private var playerPrepared = false
     private var currentIndex = -1
@@ -64,7 +71,11 @@ class MainActivity : Activity() {
     private lateinit var playButton: Button
     private lateinit var loadButton: Button
     private lateinit var modeButton: Button
+    private lateinit var themeButton: Button
     private lateinit var repeatButton: Button
+    private lateinit var panel: LinearLayout
+    private lateinit var brandLabel: TextView
+    private lateinit var productMark: TextView
     private lateinit var radioSelectors: LinearLayout
     private lateinit var countrySpinner: Spinner
     private lateinit var citySpinner: Spinner
@@ -89,7 +100,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        themes = ThemeCatalog.load(assets)
+        preferences = getSharedPreferences("player-appearance", MODE_PRIVATE)
+        val savedTheme = preferences.getString("theme", "silver")
+        currentTheme = themes.firstOrNull { it.id == savedTheme } ?: themes.first()
         createInterface()
+        applyTheme(currentTheme, save = false)
     }
 
     override fun onDestroy() {
@@ -106,36 +122,41 @@ class MainActivity : Activity() {
         val baseTop = dp(12)
         val baseRight = dp(20)
         val baseBottom = dp(12)
-        val root = LinearLayout(this).apply {
+        panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(baseLeft, baseTop, baseRight, baseBottom)
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.rgb(221, 220, 212), Color.rgb(166, 166, 157))
-            ).apply { setStroke(dp(1), Color.rgb(112, 113, 105)) }
+            background = panelBackground(currentTheme)
         }
-        applySystemBarInsets(root, baseLeft, baseTop, baseRight, baseBottom)
+        applySystemBarInsets(panel, baseLeft, baseTop, baseRight, baseBottom)
 
         val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
         }
-        header.addView(TextView(this).apply {
+        brandLabel = TextView(this).apply {
             text = "NOVA"
             textSize = 23f
             letterSpacing = 0.24f
-            setTextColor(Color.rgb(48, 53, 47))
+            setTextColor(Color.parseColor(currentTheme.text))
             setTypeface(typeface, Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        header.addView(TextView(this).apply {
+        }
+        header.addView(brandLabel, LinearLayout.LayoutParams(0, dp(38), 1f))
+        productMark = TextView(this).apply {
             text = "DIGITAL AUDIO  /  CD-01"
             textSize = 10f
             letterSpacing = 0.08f
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            setTextColor(Color.rgb(74, 76, 69))
+            setTextColor(Color.parseColor(currentTheme.text))
             setTypeface(typeface, Typeface.BOLD)
+        }
+        header.addView(productMark)
+        themeButton = makeButton("THEME")
+        themeButton.textSize = 9f
+        themeButton.setOnClickListener { showThemeMenu() }
+        header.addView(themeButton, LinearLayout.LayoutParams(dp(76), dp(34)).apply {
+            marginStart = dp(8)
         })
-        root.addView(header)
+        panel.addView(header)
 
         display = TextView(this).apply {
             text = "TRACK --\n00:00  /  00:00"
@@ -143,11 +164,11 @@ class MainActivity : Activity() {
             letterSpacing = 0.04f
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
-            setTextColor(Color.rgb(196, 227, 158))
+            setTextColor(Color.parseColor(currentTheme.lcdText))
             typeface = Typeface.MONOSPACE
             background = lcdBackground()
         }
-        root.addView(display, LinearLayout.LayoutParams(
+        panel.addView(display, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(92)
         ).apply { topMargin = dp(8) })
 
@@ -156,15 +177,15 @@ class MainActivity : Activity() {
             textSize = 12f
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setTextColor(Color.rgb(50, 54, 48))
+            setTextColor(Color.parseColor(currentTheme.text))
             setPadding(dp(4), dp(4), dp(4), dp(2))
         }
-        root.addView(metadata, LinearLayout.LayoutParams(
+        panel.addView(metadata, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
         ))
 
         modeButton = makeButton("SWITCH TO INTERNET RADIO")
-        root.addView(modeButton, LinearLayout.LayoutParams(
+        panel.addView(modeButton, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
         ).apply { topMargin = dp(4) })
         modeButton.setOnClickListener { setRadioMode(!isRadioMode) }
@@ -181,13 +202,13 @@ class MainActivity : Activity() {
         radioSelectors.addView(citySpinner, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
             marginStart = dp(5)
         })
-        root.addView(radioSelectors, LinearLayout.LayoutParams(
+        panel.addView(radioSelectors, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { topMargin = dp(4) })
         configureRadioSpinners()
 
         loadButton = makeButton("LOAD AUDIO / IMAGE")
-        root.addView(loadButton, LinearLayout.LayoutParams(
+        panel.addView(loadButton, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
         ).apply { topMargin = dp(4) })
         loadButton.setOnClickListener { openDocumentPicker() }
@@ -198,7 +219,7 @@ class MainActivity : Activity() {
             selector = android.graphics.drawable.ColorDrawable(Color.argb(35, 60, 75, 55))
             isVerticalScrollBarEnabled = true
         }
-        root.addView(itemList, LinearLayout.LayoutParams(
+        panel.addView(itemList, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ).apply { topMargin = dp(4) })
         itemList.setOnItemClickListener { _, _, position, _ ->
@@ -223,7 +244,7 @@ class MainActivity : Activity() {
         controls.addView(makeButton("▶|").apply {
             setOnClickListener { nextTrack() }
         }, controlParams())
-        root.addView(controls, LinearLayout.LayoutParams(
+        panel.addView(controls, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(50)
         ).apply { topMargin = dp(4) })
 
@@ -243,16 +264,16 @@ class MainActivity : Activity() {
             textSize = 10f
             letterSpacing = 0.08f
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            setTextColor(Color.rgb(64, 67, 60))
+            setTextColor(Color.parseColor(currentTheme.text))
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
         footer.addView(status, LinearLayout.LayoutParams(0, dp(34), 1f))
-        root.addView(footer)
+        panel.addView(footer)
 
-        setContentView(root)
+        setContentView(panel)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            root.requestApplyInsets()
+            panel.requestApplyInsets()
         }
     }
 
@@ -266,14 +287,6 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
 
         window.setDecorFitsSystemWindows(false)
-        window.statusBarColor = Color.rgb(221, 220, 212)
-        window.navigationBarColor = Color.rgb(166, 166, 157)
-        window.insetsController?.setSystemBarsAppearance(
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        )
         root.setOnApplyWindowInsetsListener { view, insets ->
             val bars = insets.getInsets(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
@@ -288,28 +301,110 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun lcdBackground() = GradientDrawable(
+    private fun panelBackground(theme: PlayerTheme) = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
-        intArrayOf(Color.rgb(24, 34, 28), Color.rgb(12, 20, 15))
+        intArrayOf(Color.parseColor(theme.panelTop), Color.parseColor(theme.panelBottom))
+    ).apply { setStroke(dp(1), Color.parseColor(theme.border)) }
+
+    private fun lcdBackground(theme: PlayerTheme = currentTheme) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.parseColor(theme.lcdTop), Color.parseColor(theme.lcdBottom))
     ).apply {
         cornerRadius = dp(5).toFloat()
-        setStroke(dp(2), Color.rgb(64, 68, 59))
+        setStroke(dp(2), Color.parseColor(theme.border))
     }
 
-    private fun makeButton(label: String): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setTextColor(Color.rgb(47, 50, 44))
-        setTypeface(typeface, Typeface.BOLD)
-        background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.rgb(247, 246, 239), Color.rgb(196, 196, 187))
-        ).apply {
-            cornerRadius = dp(5).toFloat()
-            setStroke(dp(1), Color.rgb(117, 117, 108))
+    private fun buttonBackground(theme: PlayerTheme) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.parseColor(theme.buttonTop), Color.parseColor(theme.buttonBottom))
+    ).apply {
+        cornerRadius = dp(5).toFloat()
+        setStroke(dp(1), Color.parseColor(theme.border))
+    }
+
+    private fun makeButton(label: String): Button {
+        val button = Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.parseColor(currentTheme.text))
+            setTypeface(typeface, Typeface.BOLD)
+            background = buttonBackground(currentTheme)
+            stateListAnimator = null
+            elevation = 0f
         }
-        stateListAnimator = null
-        elevation = 0f
+        themedButtons += button
+        return button
+    }
+
+    private fun showThemeMenu() {
+        val menu = PopupMenu(this, themeButton)
+        themes.forEachIndexed { index, theme ->
+            menu.menu.add(Menu.NONE, index, index, theme.name)
+                .isChecked = theme.id == currentTheme.id
+        }
+        menu.setOnMenuItemClickListener { item ->
+            themes.getOrNull(item.itemId)?.let { applyTheme(it) }
+            true
+        }
+        menu.show()
+    }
+
+    private fun applyTheme(theme: PlayerTheme, save: Boolean = true) {
+        currentTheme = theme
+        if (::panel.isInitialized) panel.background = panelBackground(theme)
+        if (::display.isInitialized) {
+            display.setTextColor(Color.parseColor(theme.lcdText))
+            display.background = lcdBackground(theme)
+        }
+        if (::brandLabel.isInitialized) brandLabel.setTextColor(Color.parseColor(theme.text))
+        if (::productMark.isInitialized) productMark.setTextColor(Color.parseColor(theme.text))
+        if (::metadata.isInitialized) metadata.setTextColor(Color.parseColor(theme.text))
+        if (::status.isInitialized) status.setTextColor(Color.parseColor(theme.text))
+        themedButtons.forEach { button ->
+            button.background = buttonBackground(theme)
+            button.setTextColor(
+                Color.parseColor(if (button === playButton) theme.accent else theme.text)
+            )
+        }
+        if (::countrySpinner.isInitialized) {
+            countrySpinner.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.border)
+            )
+            citySpinner.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                Color.parseColor(theme.border)
+            )
+        }
+        if (::itemList.isInitialized) {
+            itemList.divider = android.graphics.drawable.ColorDrawable(Color.parseColor(theme.border))
+            itemList.selector = android.graphics.drawable.ColorDrawable(
+                Color.argb(36, Color.red(Color.parseColor(theme.accent)),
+                    Color.green(Color.parseColor(theme.accent)),
+                    Color.blue(Color.parseColor(theme.accent)))
+            )
+            if (isRadioMode) refreshRadioList() else refreshLocalList()
+        }
+        if (save) preferences.edit().putString("theme", theme.id).apply()
+
+        window.statusBarColor = Color.parseColor(theme.panelTop)
+        window.navigationBarColor = Color.parseColor(theme.panelBottom)
+        val lightSystemBars = Color.luminance(Color.parseColor(theme.panelTop)) > 0.52f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val appearance = if (lightSystemBars) {
+                lightBars
+            } else {
+                0
+            }
+            window.insetsController?.setSystemBarsAppearance(appearance, lightBars)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (lightSystemBars) {
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            } else {
+                0
+            }
+        }
     }
 
     private fun makeSpinner() = Spinner(this).apply {
@@ -372,8 +467,27 @@ class MainActivity : Activity() {
     }
 
     private fun spinnerAdapter(entries: List<String>) =
-        ArrayAdapter(this, android.R.layout.simple_spinner_item, entries).apply {
+        themedAdapter(entries, android.R.layout.simple_spinner_item).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+    private fun themedAdapter(entries: List<String>, layout: Int) =
+        object : ArrayAdapter<String>(this, layout, entries) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup) =
+                super.getView(position, convertView, parent).apply {
+                    (this as? TextView)?.setTextColor(Color.parseColor(currentTheme.text))
+                }
+
+            override fun getDropDownView(
+                position: Int,
+                convertView: View?,
+                parent: android.view.ViewGroup
+            ) = super.getDropDownView(position, convertView, parent).apply {
+                (this as? TextView)?.apply {
+                    setTextColor(Color.parseColor(currentTheme.text))
+                    setBackgroundColor(Color.parseColor(currentTheme.panelTop))
+                }
+            }
         }
 
     private fun setRadioMode(enabled: Boolean) {
@@ -491,23 +605,21 @@ class MainActivity : Activity() {
     }
 
     private fun refreshRadioList() {
-        itemList.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_1,
+        itemList.adapter = themedAdapter(
             stations.mapIndexed { index, station ->
                 "%02d   %s".format(index + 1, station.name)
-            }
+            },
+            android.R.layout.simple_list_item_1
         )
     }
 
     private fun refreshLocalList() {
-        itemList.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_1,
+        itemList.adapter = themedAdapter(
             items.mapIndexed { index, item ->
                 val artist = item.artist.takeIf(String::isNotBlank)?.let { "  ·  $it" } ?: ""
                 "%02d   %s%s".format(index + 1, item.title, artist)
-            }
+            },
+            android.R.layout.simple_list_item_1
         )
     }
 
@@ -587,7 +699,7 @@ class MainActivity : Activity() {
                 require(prepared.isNotEmpty()) {
                     "Select WAV, MP3, FLAC, an ISO with audio files, or a CUE and its BIN together."
                 }
-                val audioItems = prepared.map(::readAudioMetadata)
+                val audioItems = prepared.map { path -> readAudioMetadata(File(path)) }
                 runOnUiThread {
                     player?.release()
                     player = null
