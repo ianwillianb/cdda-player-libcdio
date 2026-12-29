@@ -167,7 +167,7 @@ internal class DiscArtView(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
         paint.color = Color.rgb(9, 10, 10)
         canvas.drawCircle(cx, cy, radius * 0.075f, paint)
-        paint.color = Color.argb(125, Color.WHITE)
+        paint.color = colorWithAlpha(Color.WHITE, 125)
         canvas.drawCircle(cx - radius * 0.55f, cy - radius * 0.58f, radius * 0.035f, paint)
     }
 }
