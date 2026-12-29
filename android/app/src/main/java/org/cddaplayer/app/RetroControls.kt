@@ -18,9 +18,15 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
+/** Replaces the alpha byte of an ARGB color while preserving its RGB channels. */
 private fun colorWithAlpha(color: Int, alpha: Int): Int =
     (color and 0x00ffffff) or (alpha.coerceIn(0, 255) shl 24)
 
+/**
+ * Draws the receiver's brushed-metal panel background, including its frame
+ * and corner screws. The drawable uses its current bounds, so it scales with
+ * the view without caching size-dependent geometry.
+ */
 internal class BrushedMetalDrawable(
     private val topColor: Int,
     private val bottomColor: Int,
@@ -42,6 +48,7 @@ internal class BrushedMetalDrawable(
         canvas.drawRect(area, paint)
         paint.shader = null
 
+        // Alternating faint lines simulate brushed grain without bitmap assets.
         for (y in area.top until area.bottom step 3) {
             val alpha = 4 + ((y * 31 + 17) and 0x0f)
             paint.color = if (y % 2 == 0) Color.argb(alpha, 255, 255, 255)
@@ -102,10 +109,12 @@ internal class BrushedMetalDrawable(
     override fun getOpacity(): Int = PixelFormat.OPAQUE
 }
 
+/** Paints a compact-disc illustration whose tint follows the selected theme. */
 internal class DiscArtView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var accent = Color.rgb(225, 183, 104)
 
+    /** Changes the disc tint and schedules a redraw. */
     fun setAccent(color: Int) {
         accent = color
         invalidate()
@@ -172,18 +181,27 @@ internal class DiscArtView(context: Context) : View(context) {
     }
 }
 
+/**
+ * Draws a receiver-style segmented spectrum meter.
+ *
+ * The bars are a decorative activity animation rather than measured audio
+ * frequencies. While active, a delayed invalidation advances the animation
+ * without keeping a separate timer alive while playback is paused.
+ */
 internal class SpectrumMeterView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var active = false
     private var accent = Color.rgb(247, 183, 89)
     private var dim = Color.rgb(77, 58, 37)
 
+    /** Applies the lit and unlit segment colors. */
     fun setPalette(accentColor: Int, dimColor: Int) {
         accent = accentColor
         dim = dimColor
         invalidate()
     }
 
+    /** Starts or freezes the spectrum animation. */
     fun setActive(isActive: Boolean) {
         active = isActive
         invalidate()
@@ -227,16 +245,27 @@ internal class SpectrumMeterView(context: Context) : View(context) {
     }
 }
 
+/**
+ * Custom volume control with a 270-degree arc, keyboard focus, and click semantics.
+ *
+ * Volume changes are normalized to [0, 1]; listeners can distinguish live
+ * movement from the final value committed when the user's finger is released.
+ */
 internal class VolumeDialView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var accent = Color.rgb(225, 183, 104)
+
+    /** Current linear volume fraction, clamped to the supported range. */
     var volume: Float = 0.72f
         set(value) {
             field = value.coerceIn(0f, 1f)
             contentDescription = "Volume ${(field * 100).toInt()} percent"
             invalidate()
         }
+        /** Called during pointer movement so audio output can respond immediately. */
     var onVolumeChanged: ((Float) -> Unit)? = null
+
+        /** Called when the user releases the dial, suitable for persisting preferences. */
         var onVolumeCommitted: ((Float) -> Unit)? = null
 
     init {
@@ -244,6 +273,7 @@ internal class VolumeDialView(context: Context) : View(context) {
         contentDescription = "Volume 72 percent"
     }
 
+    /** Updates the dial's highlighted ticks and pointer color. */
     fun setAccent(color: Int) {
         accent = color
         invalidate()
@@ -316,6 +346,8 @@ internal class VolumeDialView(context: Context) : View(context) {
                 val dy = event.y - height / 2f
                 var angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                 if (angle < 0) angle += 360f
+                // Map the visible 135..405 degree sweep to 0..1; the arc's
+                // unpainted gap naturally clamps to one of the two endpoints.
                 val offset = (angle - 135f + 360f) % 360f
                 volume = (offset / 270f).coerceIn(0f, 1f)
                 onVolumeChanged?.invoke(volume)

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 
 namespace fs = std::filesystem;
 
+/** Fails the test with a diagnostic when an import invariant is not satisfied. */
 void require(bool condition, const std::string &message)
 {
     if (!condition)
@@ -31,6 +33,8 @@ void putLe32(std::vector<unsigned char> &data, std::size_t offset, std::uint32_t
 
 int main()
 {
+    // Use a unique temporary root so repeated or parallel test runs do not
+    // share generated media or extraction outputs.
     const fs::path root = fs::temp_directory_path()
         / ("cdda-import-test-" + std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -40,19 +44,34 @@ int main()
     try
     {
         fs::create_directories(imported);
+        const fs::path cueDirectory = imported / "cue";
+        const fs::path binDirectory = cueDirectory / "assets";
+        fs::create_directories(binDirectory);
         std::array<char, 2352 * 2> sectors{};
-        for (std::size_t index = 0; index < sectors.size(); index += 2)
+        constexpr double pi = 3.14159265358979323846;
+        // Create two CDDA sectors of big-endian 44.1 kHz stereo sine samples.
+        // Importing this fixture must reverse each sample's byte order for WAV.
+        for (std::size_t frame = 0; frame < sectors.size() / 4; ++frame)
         {
-            sectors[index] = static_cast<char>(0x11);
-            sectors[index + 1] = static_cast<char>(0x22);
+            const auto sample = static_cast<std::int16_t>(
+                std::lround(12000.0 * std::sin(2.0 * pi * 440.0 * frame / 44100.0)));
+            const auto encoded = static_cast<std::uint16_t>(sample);
+            for (std::size_t channel = 0; channel < 2; ++channel)
+            {
+                const std::size_t offset = frame * 4 + channel * 2;
+                sectors[offset] = static_cast<char>((encoded >> 8) & 0xff);
+                sectors[offset + 1] = static_cast<char>(encoded & 0xff);
+            }
         }
         {
-            std::ofstream bin(imported / "disc.bin", std::ios::binary);
+            std::ofstream bin(binDirectory / "disc.bin", std::ios::binary);
             bin.write(sectors.data(), sectors.size());
         }
         {
-            std::ofstream cue(imported / "disc.cue");
-            cue << "FILE \"disc.bin\" BINARY\n"
+            std::ofstream cue(cueDirectory / "disc.cue");
+            // The referenced BIN is nested relative to the CUE, exercising
+            // path resolution as well as splitting at INDEX 01 boundaries.
+            cue << "FILE \"assets/disc.bin\" BINARY\n"
                 << "  TRACK 01 AUDIO\n"
                 << "    INDEX 01 00:00:00\n"
                 << "  TRACK 02 AUDIO\n"
@@ -60,7 +79,7 @@ int main()
         }
 
         const auto tracks = prepareAudio(
-            (imported / "disc.cue").string(), imported.string(), output.string());
+            (cueDirectory / "disc.cue").string(), imported.string(), output.string());
         require(tracks.size() == 2, "CUE import should produce both audio tracks");
 
         for (const auto &track : tracks)
@@ -68,16 +87,31 @@ int main()
             require(fs::file_size(track) == 44 + 2352,
                     "Each generated WAV should contain one CD audio sector");
             std::ifstream wav(track, std::ios::binary);
-            std::array<unsigned char, 48> headerAndSample{};
-            wav.read(reinterpret_cast<char *>(headerAndSample.data()),
-                     headerAndSample.size());
-            require(std::string(
-                        reinterpret_cast<char *>(headerAndSample.data()), 4) == "RIFF",
+            std::array<unsigned char, 44> header{};
+            wav.read(reinterpret_cast<char *>(header.data()), header.size());
+            require(std::string(reinterpret_cast<char *>(header.data()), 4) == "RIFF",
                     "Generated audio should have a RIFF/WAV header");
-            require(headerAndSample[44] == 0x22 && headerAndSample[45] == 0x11,
-                    "CDDA samples should be byte-swapped to little-endian WAV");
+            std::array<unsigned char, 2352> pcm{};
+            wav.read(reinterpret_cast<char *>(pcm.data()), pcm.size());
+            const std::size_t firstFrame = track == tracks.front() ? 0 : sectors.size() / 8;
+            for (std::size_t frame = 0; frame < 588; ++frame)
+            {
+                const auto expected = static_cast<std::int16_t>(std::lround(
+                    12000.0 * std::sin(2.0 * pi * 440.0 * (firstFrame + frame) / 44100.0)));
+                for (std::size_t channel = 0; channel < 2; ++channel)
+                {
+                    const std::size_t offset = frame * 4 + channel * 2;
+                    const auto encoded = static_cast<std::uint16_t>(
+                        pcm[offset] | (static_cast<unsigned int>(pcm[offset + 1]) << 8));
+                    const auto sample = static_cast<std::int16_t>(encoded);
+                    require(sample == expected,
+                            "CUE/BIN audio must decode to undistorted little-endian PCM");
+                }
+            }
         }
 
+        // Construct the smallest ISO9660 tree containing one WAV file so the
+        // test covers descriptor parsing, directory traversal, and extraction.
         std::vector<unsigned char> isoImage(22 * 2048);
         const std::size_t descriptor = 16 * 2048;
         isoImage[descriptor] = 1;

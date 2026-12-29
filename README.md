@@ -12,7 +12,7 @@ a CUE/BIN pair for audio CD images.
 On Debian or Ubuntu, install the development dependencies:
 
 ```sh
-sudo apt install build-essential cmake pkg-config qt6-base-dev qt6-multimedia-dev libcdio-dev libao-dev
+sudo apt install build-essential cmake pkg-config qt6-base-dev qt6-multimedia-dev libcdio-dev libao-dev ffmpeg
 ```
 
 Then configure and build:
@@ -22,10 +22,16 @@ cmake -S . -B build
 cmake --build build
 ```
 
-Run `./build/cdda-player` with an audio CD in the drive. Use the source button
-to switch between physical CD, local files/images, and Internet Radio.
+Run `./build/cdda-player` to open the local audio library. Use the source button
+to switch between local files, Internet Radio, and physical CD playback.
+Local playback includes seeking, volume, repeat, shuffle, and equalizer presets
+for files, radio, and physical CDs; theme, volume, shuffle, and equalizer
+preferences are saved between launches. Open a CUE sheet or select its matching
+BIN file to import the split audio tracks; the CUE-referenced BIN can be in a
+relative subfolder.
 Radio Browser provides the station directory without requiring a user-owned
-database or API key. Theme selection is saved between launches.
+database or API key, and the Linux client retries alternate directory hosts if
+one is unavailable.
 
 ## Build Android APK
 

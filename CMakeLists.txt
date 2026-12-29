@@ -10,6 +10,10 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Network)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CDIO REQUIRED IMPORTED_TARGET libcdio)
 pkg_check_modules(AO REQUIRED IMPORTED_TARGET ao)
+find_program(FFMPEG_EXECUTABLE NAMES ffmpeg)
+if(NOT FFMPEG_EXECUTABLE)
+    message(FATAL_ERROR "FFmpeg is required for Linux equalizer presets.")
+endif()
 
 add_executable(cdda-player
     main.cpp
@@ -27,6 +31,9 @@ target_link_libraries(cdda-player PRIVATE
     Qt6::Network
     PkgConfig::CDIO
     PkgConfig::AO
+)
+target_compile_definitions(cdda-player PRIVATE
+    FFMPEG_EXECUTABLE="${FFMPEG_EXECUTABLE}"
 )
 
 include(CTest)

@@ -16,10 +16,12 @@
 namespace
 {
 namespace fs = std::filesystem;
+// CDDA sectors contain 588 stereo frames: 2352 bytes at 44.1 kHz, 16-bit PCM.
 constexpr std::uint32_t SectorBytes = 2352;
 constexpr std::uint32_t CdFramesPerSecond = 75;
 constexpr std::uint32_t IsoSectorBytes = 2048;
 
+/** A CUE track's backing file, INDEX 01 start, and audio/data classification. */
 struct CueTrack
 {
     fs::path source;
@@ -90,9 +92,14 @@ int parseCueTime(const std::string &value)
     {
         throw std::runtime_error("The CUE sheet contains an invalid INDEX 01 time.");
     }
+    // CUE time is MM:SS:FF, where FF counts 1/75-second CD frames.
     return (minutes * 60 + seconds) * static_cast<int>(CdFramesPerSecond) + frames;
 }
 
+/**
+ * Parses track boundaries while resolving FILE references relative to the CUE.
+ * The import-directory fallback supports Android's flattened multi-file import.
+ */
 std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir)
 {
     std::ifstream cue(cuePath);
@@ -140,7 +147,18 @@ std::vector<CueTrack> readCue(const fs::path &cuePath, const fs::path &importDir
                 filename = value.substr(0, value.find_first_of(" \t"));
             }
             std::replace(filename.begin(), filename.end(), '\\', '/');
-            source = importDir / fs::path(filename).filename();
+            const fs::path cueReference(filename);
+            const fs::path cueDirectory =
+                cuePath.has_parent_path() ? cuePath.parent_path() : importDir;
+            // Prefer the CUE sheet's own folder to preserve referenced subfolders;
+            // fall back to the import root for files flattened by the Android picker.
+            source = cueReference.is_absolute()
+                         ? cueReference
+                         : cueDirectory / cueReference;
+            if (!fs::is_regular_file(source))
+            {
+                source = importDir / cueReference.filename();
+            }
         }
         else if (keyword == "TRACK")
         {
@@ -190,6 +208,8 @@ std::vector<std::string> extractCue(
         }
 
         int endFrame = static_cast<int>(fs::file_size(track.source) / SectorBytes);
+        // A track ends where the next track in the same backing image begins.
+        // If no later INDEX 01 exists for that file, it extends to end-of-file.
         for (std::size_t next = index + 1; next < cueTracks.size(); ++next)
         {
             if (cueTracks[next].source == track.source)
@@ -238,6 +258,8 @@ std::vector<std::string> extractCue(
             {
                 throw std::runtime_error("The BIN image ended before a CUE track finished.");
             }
+            // Raw CDDA stores each 16-bit sample most-significant byte first;
+            // the generated PCM WAV requires little-endian samples.
             for (std::streamsize byte = 0; byte + 1 < chunk; byte += 2)
             {
                 std::swap(buffer[static_cast<std::size_t>(byte)],
@@ -286,6 +308,8 @@ std::vector<IsoEntry> readIsoDirectory(
         const unsigned int recordLength = contents[offset];
         if (recordLength == 0)
         {
+            // ISO9660 directory records never cross a logical sector boundary;
+            // a zero length marks the remaining bytes in this sector as padding.
             offset = ((offset / IsoSectorBytes) + 1) * IsoSectorBytes;
             continue;
         }
@@ -319,6 +343,8 @@ std::vector<IsoEntry> readIsoDirectory(
 
 std::string safeFilename(std::string name)
 {
+    // Keep extracted names portable and prevent path separators from escaping
+    // the chosen output directory.
     for (char &character : name)
     {
         const auto byte = static_cast<unsigned char>(character);
@@ -339,6 +365,8 @@ void extractIsoDirectory(
     const fs::path &outputDir,
     std::vector<std::string> &outputs)
 {
+    // Directory cycles are malformed ISO input; the depth cap also bounds work
+    // for unusually deep but otherwise valid directory trees.
     if (depth > 8 || !visited.insert(extent).second)
     {
         return;
@@ -388,6 +416,7 @@ std::vector<std::string> extractIso(const fs::path &isoPath, const fs::path &out
         throw std::runtime_error("Could not open the ISO image.");
     }
     std::array<unsigned char, IsoSectorBytes> descriptor{};
+    // ISO9660 places the primary volume descriptor at logical sector 16.
     iso.seekg(static_cast<std::streamoff>(16) * IsoSectorBytes);
     iso.read(reinterpret_cast<char *>(descriptor.data()), descriptor.size());
     if (iso.gcount() != static_cast<std::streamsize>(descriptor.size())
@@ -425,6 +454,8 @@ std::vector<std::string> prepareAudio(
     fs::create_directories(outputDir);
 
     const std::string extension = lowerExtension(input);
+    // Dispatch by container type while keeping ordinary compressed audio
+    // untouched; only image formats need extraction before playback.
     if (extension == ".cue")
     {
         return extractCue(input, fs::path(importDirectory), outputDir);

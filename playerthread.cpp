@@ -5,8 +5,12 @@
 #include <cdio/track.h>
 #include <ao/ao.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -14,8 +18,65 @@ namespace
 {
 constexpr int AudioSectorBytes = 2352;
 constexpr int SectorsPerSecond = 75;
+constexpr double Pi = 3.14159265358979323846;
 
 enum class PlaybackState { Playing, Paused, Stopped };
+
+/**
+ * Direct Form II Transposed peaking biquad. z1/z2 hold independent delay
+ * samples for the left and right channel so stereo history never mixes.
+ */
+struct Biquad
+{
+    double b0 = 1.0;
+    double b1 = 0.0;
+    double b2 = 0.0;
+    double a1 = 0.0;
+    double a2 = 0.0;
+    std::array<double, 2> z1{};
+    std::array<double, 2> z2{};
+
+    void configure(double frequency, double gainDb)
+    {
+        constexpr double sampleRate = 44100.0;
+        constexpr double q = 1.0;
+        const double amplitude = std::pow(10.0, gainDb / 40.0);
+        const double omega = 2.0 * Pi * frequency / sampleRate;
+        const double cosine = std::cos(omega);
+        const double alpha = std::sin(omega) / (2.0 * q);
+        // RBJ peaking-EQ coefficients, normalized by a0 for the sample loop.
+        const double a0 = 1.0 + alpha / amplitude;
+        b0 = (1.0 + alpha * amplitude) / a0;
+        b1 = (-2.0 * cosine) / a0;
+        b2 = (1.0 - alpha * amplitude) / a0;
+        a1 = (-2.0 * cosine) / a0;
+        a2 = (1.0 - alpha / amplitude) / a0;
+        z1.fill(0.0);
+        z2.fill(0.0);
+    }
+
+    double process(double input, std::size_t channel)
+    {
+        const double output = b0 * input + z1[channel];
+        z1[channel] = b1 * input - a1 * output + z2[channel];
+        z2[channel] = b2 * input - a2 * output;
+        return output;
+    }
+};
+
+std::array<double, 3> presetGains(int preset)
+{
+    // The bands correspond to the same bass, midrange, and treble controls
+    // exposed by the file/radio FFmpeg presets in MainWindow.
+    switch (preset)
+    {
+    case 1: return {6.0, 0.0, 0.0};
+    case 2: return {3.0, 1.0, -2.0};
+    case 3: return {-1.0, 4.0, 1.0};
+    case 4: return {-1.0, 2.0, 4.0};
+    default: return {0.0, 0.0, 0.0};
+    }
+}
 }
 
 PlayerThread::PlayerThread(QObject *parent)
@@ -56,6 +117,16 @@ void PlayerThread::previousTrack()
 void PlayerThread::setRepeat(bool enabled)
 {
     repeat_.store(enabled);
+}
+
+void PlayerThread::setVolume(int percent)
+{
+    volumePercent_.store(std::clamp(percent, 0, 100));
+}
+
+void PlayerThread::setEqualizerPreset(int preset)
+{
+    equalizerPreset_.store(std::clamp(preset, 0, 4));
 }
 
 void PlayerThread::run()
@@ -114,10 +185,14 @@ void PlayerThread::run()
     PlaybackState state = PlaybackState::Playing;
     bool trackAnnounced = false;
     std::uint8_t buffer[AudioSectorBytes];
+    std::array<Biquad, 3> equalizer;
+    int configuredPreset = -1;
 
     emit statusChanged("Playing");
     while (!isInterruptionRequested())
     {
+        // Commands are sampled between sector reads so UI calls never block on
+        // the drive or audio device; state changes take effect at sector edges.
         const Command command = pendingCommand_.exchange(Command::None);
         switch (command)
         {
@@ -199,6 +274,39 @@ void PlayerThread::run()
         {
             emit errorOccurred(QString("Could not read audio sector %1.").arg(position));
             break;
+        }
+        const int volume = volumePercent_.load();
+        const int preset = equalizerPreset_.load();
+        if (preset != configuredPreset)
+        {
+            const auto gains = presetGains(preset);
+            constexpr std::array<double, 3> frequencies{120.0, 1500.0, 8000.0};
+            for (std::size_t band = 0; band < equalizer.size(); ++band)
+            {
+                equalizer[band].configure(frequencies[band], gains[band]);
+            }
+            configuredPreset = preset;
+        }
+        if (volume < 100 || preset != 0)
+        {
+            // CDDA is interleaved signed 16-bit stereo PCM. Keep the biquad's
+            // two histories separate while applying gain/filtering in place.
+            for (std::size_t offset = 0, frame = 0; offset < AudioSectorBytes;
+                 offset += sizeof(std::int16_t), ++frame)
+            {
+                std::int16_t sample = 0;
+                std::memcpy(&sample, buffer + offset, sizeof(sample));
+                double processed = static_cast<double>(sample) * volume / 100.0;
+                if (preset != 0)
+                {
+                    processed = equalizer[0].process(processed, frame % 2);
+                    processed = equalizer[1].process(processed, frame % 2);
+                    processed = equalizer[2].process(processed, frame % 2);
+                }
+                sample = static_cast<std::int16_t>(
+                    std::clamp(processed, -32768.0, 32767.0));
+                std::memcpy(buffer + offset, &sample, sizeof(sample));
+            }
         }
         if (!ao_play(device, reinterpret_cast<char *>(buffer), AudioSectorBytes))
         {

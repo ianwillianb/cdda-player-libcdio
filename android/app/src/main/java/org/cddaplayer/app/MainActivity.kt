@@ -35,7 +35,17 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
+/**
+ * Android receiver interface and playback coordinator.
+ *
+ * The activity owns the view hierarchy and user-visible playback state.
+ * Local audio and radio use [MediaPlayer]; Android's platform [Equalizer] is
+ * attached to the active media audio session. CUE/BIN and ISO parsing runs
+ * through the native importer on a background executor, while view updates
+ * are posted back to the main thread.
+ */
 class MainActivity : Activity() {
+    /** File metadata cached beside its path for playlist and track-card rendering. */
     private data class AudioItem(
         val file: File,
         val title: String,
@@ -43,16 +53,21 @@ class MainActivity : Activity() {
         val album: String,
         val bitrate: String
     ) {
+        /** Non-empty artist and album labels, separated for compact display. */
         val detail: String
             get() = listOf(artist, album).filter(String::isNotBlank).joinToString("  ·  ")
 
+        /** Audio type and optional encoded bitrate shown below the track title. */
         val format: String
             get() = listOf(file.extension.uppercase() + " AUDIO", bitrate)
                 .filter(String::isNotBlank)
                 .joinToString("  ·  ")
     }
 
+    // Image imports mutate shared app/cache directories, so serialize them.
     private val importer = Executors.newSingleThreadExecutor()
+    // Country, city, and station requests can overlap; per-query generations
+    // below ensure only the latest result is allowed to update the screen.
     private val radioWorker = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val items = mutableListOf<AudioItem>()
@@ -127,6 +142,8 @@ class MainActivity : Activity() {
     private lateinit var countrySpinner: Spinner
     private lateinit var citySpinner: Spinner
 
+    // Poll local playback only while it is actually playing; a seek gesture
+    // temporarily owns the progress bar and must not be overwritten.
     private val progressUpdater = object : Runnable {
         override fun run() {
             val activePlayer = player
@@ -148,12 +165,22 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Imports a CUE or ISO image through the JNI bridge.
+     *
+     * @param selectedPath Absolute path to the copied container file.
+     * @param importDirectory Directory containing the selected file and related media.
+     * @param outputDirectory Destination for extracted playable tracks.
+     * @return Absolute paths to prepared files.
+     * @throws IllegalArgumentException If native parsing or extraction fails.
+     */
     external fun nativePrepare(
         selectedPath: String,
         importDirectory: String,
         outputDirectory: String
     ): Array<String>
 
+    /** Restores preferences and creates the themed receiver screen. */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         themes = ThemeCatalog.load(assets)
@@ -167,6 +194,7 @@ class MainActivity : Activity() {
         applyTheme(currentTheme, save = false)
     }
 
+    /** Cancels UI timers and releases media/effect and worker resources. */
     override fun onDestroy() {
         mainHandler.removeCallbacks(progressUpdater)
         countryTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -180,6 +208,12 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    /**
+     * Constructs the receiver view hierarchy and wires its transport controls.
+     *
+     * Views are created programmatically so their dimensions and spacing can
+     * use density-aware values consistently across Android screen sizes.
+     */
     private fun createInterface() {
         val baseLeft = dp(20)
         val baseTop = dp(14)
@@ -750,6 +784,7 @@ class MainActivity : Activity() {
         return button
     }
 
+    /** Displays the bundled palettes and applies the selected theme immediately. */
     private fun showThemeMenu() {
         val menu = PopupMenu(this, themeButton)
         themes.forEachIndexed { index, theme ->
@@ -763,6 +798,7 @@ class MainActivity : Activity() {
         menu.show()
     }
 
+    /** Displays the supported system-equalizer presets. */
     private fun showSoundMenu() {
         val presets = listOf("Flat", "Bass Boost", "Warm", "Vocal", "Bright")
         val menu = PopupMenu(this, soundButton)
@@ -776,6 +812,10 @@ class MainActivity : Activity() {
         menu.show()
     }
 
+    /**
+     * Saves the requested sound preset and applies it to the prepared audio session.
+     * A device may have no platform Equalizer or may reject its configuration.
+     */
     private fun applySoundPreset(preset: String) {
         eqPreset = preset
         soundButton.text = "EQ  ·  ${preset.uppercase()}"
@@ -792,6 +832,15 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Reconfigures Android's equalizer bands for the active MediaPlayer session.
+     *
+     * Center frequencies are converted from millihertz to hertz before mapping
+     * them to a preset curve. Requested band levels are clamped to the device's
+     * reported range because available bands and gain limits are hardware-specific.
+     *
+     * @return True when flat playback or an enabled preset is available.
+     */
     private fun configureEqualizer(): Boolean {
         releaseEqualizer()
         if (eqPreset == "Flat") return true
@@ -803,6 +852,8 @@ class MainActivity : Activity() {
             val range = effect.bandLevelRange
             for (index in 0 until effect.numberOfBands.toInt()) {
                 val band = index.toShort()
+                // Android reports center frequencies in millihertz and band
+                // levels in millibels; convert frequency for readable thresholds.
                 val frequencyHz = effect.getCenterFreq(band) / 1000
                 val level = when (eqPreset) {
                     "Bass Boost" -> when {
@@ -843,11 +894,17 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Releases the effect before its player/audio session is replaced or stopped. */
     private fun releaseEqualizer() {
         equalizer?.release()
         equalizer = null
     }
 
+    /**
+     * Applies one palette to the receiver panel, LCD, artwork, and controls.
+     * @param theme Complete palette loaded by [ThemeCatalog].
+     * @param save Whether the selected stable theme ID should be persisted.
+     */
     private fun applyTheme(theme: PlayerTheme, save: Boolean = true) {
         currentTheme = theme
         if (::panel.isInitialized) panel.background = panelBackground(theme)
@@ -981,6 +1038,7 @@ class MainActivity : Activity() {
             marginEnd = dp(5)
         }
 
+    /** Connects country/city selections to cancellable, generation-checked searches. */
     private fun configureRadioSpinners() {
         countrySpinner.adapter = spinnerAdapter(listOf("Choose country"))
         citySpinner.adapter = spinnerAdapter(listOf("Choose city"))
@@ -1083,6 +1141,10 @@ class MainActivity : Activity() {
             }
         }
 
+    /**
+     * Switches between local-library and radio browsing, clearing state owned
+     * by the previous mode before starting any new directory lookup.
+     */
     private fun setRadioMode(enabled: Boolean) {
         stopPlayback()
         countryRequestGeneration++
@@ -1135,6 +1197,10 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Loads country options off the UI thread and ignores results from stale requests.
+     * A main-thread timeout exposes a retry action if the directory does not respond.
+     */
     private fun loadCountries() {
         val requestId = ++countryRequestGeneration
         countryTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -1194,6 +1260,10 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Loads distinct cities for the selected country without blocking the UI.
+     * @param country Country associated with this request and its eventual result.
+     */
     private fun loadCities(country: String) {
         val requestId = ++cityRequestGeneration
         cityTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -1253,6 +1323,10 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Loads playable station URLs for the selected country/city pair.
+     * Results are applied only if mode, selection, and request generation still match.
+     */
     private fun loadStations(country: String, city: String) {
         val requestId = ++stationRequestGeneration
         stationTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -1311,6 +1385,7 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Rebuilds the visible station list and its item count from [stations]. */
     private fun refreshRadioList() {
         itemList.adapter = themedAdapter(
             stations.mapIndexed { index, station ->
@@ -1321,6 +1396,7 @@ class MainActivity : Activity() {
         libraryCount.text = "${stations.size} STATIONS"
     }
 
+    /** Rebuilds the visible local playlist and its item count from [items]. */
     private fun refreshLocalList() {
         itemList.adapter = themedAdapter(
             items.mapIndexed { index, item ->
@@ -1332,6 +1408,7 @@ class MainActivity : Activity() {
         libraryCount.text = "${items.size} TRACKS"
     }
 
+    /** Opens the system document picker for one or more audio/image files. */
     private fun openDocumentPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -1342,6 +1419,7 @@ class MainActivity : Activity() {
     }
 
     @Deprecated("Use the Activity Result API when the Android UI is migrated.")
+    /** Converts the picker response into URI inputs for the background importer. */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQUEST_OPEN_AUDIO || resultCode != RESULT_OK || data == null) {
@@ -1357,6 +1435,15 @@ class MainActivity : Activity() {
         if (uris.isNotEmpty()) importUris(uris)
     }
 
+    /**
+     * Copies selected document URIs into app storage, extracts image tracks,
+     * reads metadata, and publishes the completed playlist on the UI thread.
+     *
+     * Copying first gives the native path-based importer stable access to files
+     * selected through Android's content-provider API.
+     *
+     * @param uris Document-provider URIs selected by the user.
+     */
     private fun importUris(uris: List<Uri>) {
         mainHandler.removeCallbacks(progressUpdater)
         releaseEqualizer()
@@ -1379,6 +1466,9 @@ class MainActivity : Activity() {
                     deleteRecursively()
                     mkdirs()
                 }
+                // Copy selected CUE/BIN files into one import root; the native
+                // importer can fall back to the referenced BIN basename when
+                // the document picker has flattened their original subfolders.
                 val copied = uris.map { uri ->
                     val name = queryDisplayName(uri)
                     val destination = File(importDir, name)
@@ -1389,6 +1479,8 @@ class MainActivity : Activity() {
                     destination
                 }
 
+                // Extract each image to its own destination to prevent names
+                // from separate CUE/ISO imports from colliding.
                 val prepared = mutableListOf<String>()
                 copied.filter { it.extension.equals("cue", ignoreCase = true) }
                     .forEachIndexed { index, file ->
@@ -1438,6 +1530,7 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Reads embedded tags when available and falls back to the file name. */
     private fun readAudioMetadata(file: File): AudioItem {
         val fallbackTitle = file.nameWithoutExtension.replace('_', ' ')
         val retriever = MediaMetadataRetriever()
@@ -1465,6 +1558,7 @@ class MainActivity : Activity() {
         return AudioItem(file, title, artist, album, bitrate)
     }
 
+    /** Returns a safe leaf filename for copying a content URI into app storage. */
     private fun queryDisplayName(uri: Uri): String {
         var name: String? = null
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -1478,6 +1572,7 @@ class MainActivity : Activity() {
         return safeName
     }
 
+    /** Starts a local playlist row and removes it from the current shuffle cycle. */
     private fun startPlayback(index: Int) {
         if (index !in items.indices) return
         shuffleQueue.remove(index)
@@ -1487,6 +1582,7 @@ class MainActivity : Activity() {
         startMedia(item.file.absolutePath, index, item.title, item.detail, item.format, false)
     }
 
+    /** Starts the selected station and updates the track card with directory metadata. */
     private fun playRadioStation(index: Int) {
         if (index !in stations.indices) return
         currentRadioIndex = index
@@ -1505,6 +1601,20 @@ class MainActivity : Activity() {
         )
     }
 
+    /**
+     * Replaces the current player with a local file or live stream.
+     *
+     * All listeners capture the newly created player; preparation is asynchronous,
+     * so playback, duration, and the platform equalizer are initialized only after
+     * MediaPlayer reports that its audio session is ready.
+     *
+     * @param source Absolute local path or supported stream URL.
+     * @param index Playlist/station row associated with this source.
+     * @param title Primary track or station label.
+     * @param detail Artist/album or station location/tag details.
+     * @param format Format label displayed on the track card.
+     * @param isRadio Whether the source is a live stream with no seekable duration.
+     */
     private fun startMedia(
         source: String,
         index: Int,
@@ -1552,6 +1662,8 @@ class MainActivity : Activity() {
             currentDurationMs = if (isRadio) 0 else readyPlayer.duration.coerceAtLeast(0)
             durationLabel.text = if (isRadio) "LIVE" else formatTime(currentDurationMs / 1000)
             trackProgress.isEnabled = !isRadio && currentDurationMs > 0
+            // The audio session ID is valid here, so the platform EQ can attach
+            // to this player rather than an old or not-yet-prepared session.
             val eqAvailable = configureEqualizer()
             readyPlayer.start()
             status.text = when {
@@ -1565,6 +1677,8 @@ class MainActivity : Activity() {
             }
             if (!isRadio) mainHandler.post(progressUpdater)
         }
+        // Completion advances according to the same repeat/shuffle policy as
+        // the manual transport buttons; radio completion tunes the next station.
         newPlayer.setOnCompletionListener {
             if (isRadio) {
                 skipRadio(1)
@@ -1609,6 +1723,7 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Pauses, resumes, or initializes the selected local track/radio station. */
     private fun togglePlayback() {
         val activePlayer = player
         if (activePlayer?.isPlaying == true) {
@@ -1633,6 +1748,7 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Releases playback/effects and resets seek, timing, and track-card state. */
     private fun stopPlayback() {
         mainHandler.removeCallbacks(progressUpdater)
         releaseEqualizer()
@@ -1664,6 +1780,7 @@ class MainActivity : Activity() {
         if (::status.isInitialized) status.text = "STOPPED"
     }
 
+    /** Moves to the prior local row or wraps backward through radio stations. */
     private fun previousTrack() {
         if (isRadioMode) {
             skipRadio(-1)
@@ -1678,6 +1795,7 @@ class MainActivity : Activity() {
         startPlayback(previous)
     }
 
+    /** Moves to the next local row or radio station, honoring shuffle mode. */
     private fun nextTrack() {
         if (isRadioMode) {
             skipRadio(1)
@@ -1692,6 +1810,10 @@ class MainActivity : Activity() {
         startPlayback(next)
     }
 
+    /**
+     * Tunes another station, wrapping at either end of the current result list.
+     * @param direction Negative selects backward; positive selects forward.
+     */
     private fun skipRadio(direction: Int) {
         if (stations.isEmpty()) {
             status.text = "CHOOSE A COUNTRY AND CITY FIRST"
@@ -1707,6 +1829,10 @@ class MainActivity : Activity() {
         playRadioStation(next)
     }
 
+    /**
+     * Draws the next entry from a shuffled cycle, excluding the current row on refill.
+     * @return Playlist row to start.
+     */
     private fun nextShuffledIndex(count: Int, current: Int): Int {
         if (count <= 1) return current.coerceAtLeast(0)
         if (shuffleQueue.none { it in 0 until count }) {
@@ -1716,6 +1842,7 @@ class MainActivity : Activity() {
         return shuffleQueue.removeAt(0)
     }
 
+    /** Chooses a random valid row other than the current one when possible. */
     private fun randomOtherIndex(count: Int, current: Int): Int {
         if (count <= 1) return current.coerceAtLeast(0)
         if (current !in 0 until count) return Random.nextInt(count)
@@ -1723,6 +1850,7 @@ class MainActivity : Activity() {
         return if (candidate >= current) candidate + 1 else candidate
     }
 
+    /** Formats the LCD's track number, elapsed time, and non-negative remaining time. */
     private fun displayText(positionMs: Int, durationMs: Int): String {
         val elapsed = formatTime(positionMs / 1000)
         val remaining = formatTime(((durationMs - positionMs).coerceAtLeast(0)) / 1000)
@@ -1733,9 +1861,11 @@ class MainActivity : Activity() {
         )
     }
 
+    /** Formats whole seconds as a zero-padded MM:SS label. */
     private fun formatTime(seconds: Int): String =
         "%02d:%02d".format(seconds / 60, seconds % 60)
 
+    /** Converts a density-independent dimension to the current display's pixels. */
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
