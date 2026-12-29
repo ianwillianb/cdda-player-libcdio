@@ -729,6 +729,8 @@ class MainActivity : Activity() {
 
     private fun loadCities(country: String) {
         countrySpinner.isEnabled = false
+        citySpinner.isEnabled = false
+        citySpinner.adapter = spinnerAdapter(listOf("Loading cities..."))
         status.text = "LOADING CITIES"
         radioWorker.execute {
             try {
